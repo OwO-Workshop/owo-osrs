@@ -16,7 +16,9 @@ use owo_ctl::{AbilityManifest, CommandSpec, EventSpec, RiskTier, SurfaceSpec};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::capture::{allocate_capture_path, build_capture_result, validate_png_file};
+use crate::capture::{
+    allocate_capture_path, build_capture_result, validate_png_file, validate_requested_out_path,
+};
 use crate::error::OsrsError;
 use crate::launcher::{
     LauncherConfig, ManagedChild, StopEscalation, build_launch_plan, spawn_managed_child,
@@ -269,10 +271,20 @@ impl OsrsService {
         }
     }
 
-    /// Detaches the active `owod` event sink when a session closes.
-    pub fn detach_event_sink(&self) {
+    /// Detaches the active `owod` event sink, cancels in-flight captures, and resets
+    /// `bridge_connected` so reconnects never republish stale bridge presence.
+    pub fn on_owod_disconnected(&self) {
         if let Ok(mut slot) = self.event_tx.lock() {
             *slot = None;
+        }
+        self.cancel_all_pending_captures();
+        let has_child = self
+            .child
+            .try_lock()
+            .map(|guard| guard.is_some())
+            .unwrap_or(true);
+        if self.current_state().bridge_connected {
+            self.update_state(|s| s.on_bridge_disconnected(has_child, now_unix_ms()));
         }
     }
 
@@ -283,21 +295,28 @@ impl OsrsService {
         }
     }
 
-    /// Applies `osrs.*` config overrides returned by `owod` `config.get` or `config.changed`.
+    /// Applies `osrs.*` config overrides from `owod` `config.get` (supporting both flat
+    /// `"osrs.jre_path"` KV entries and nested `{"osrs": {"jre_path": ...}}` objects).
     pub fn apply_owod_config(&self, config_map: &Map<String, Value>) {
         let Ok(mut cfg) = self.config.lock() else {
             return;
         };
-        if let Some(v) = config_map.get("osrs.jre_path") {
+        let nested = config_map.get("osrs").and_then(Value::as_object);
+        let lookup = |short: &str, flat: &str| -> Option<&Value> {
+            config_map
+                .get(flat)
+                .or_else(|| nested.and_then(|n| n.get(short)))
+        };
+        if let Some(v) = lookup("jre_path", "osrs.jre_path") {
             cfg.jre_path = parse_optional_path_value(v);
         }
-        if let Some(v) = config_map.get("osrs.runelite_path") {
+        if let Some(v) = lookup("runelite_path", "osrs.runelite_path") {
             cfg.runelite_path = parse_optional_path_value(v);
         }
-        if let Some(v) = config_map.get("osrs.repo_dir") {
+        if let Some(v) = lookup("repo_dir", "osrs.repo_dir") {
             cfg.repo_dir = parse_optional_path_value(v);
         }
-        if let Some(v) = config_map.get("osrs.play_kit_jar") {
+        if let Some(v) = lookup("play_kit_jar", "osrs.play_kit_jar") {
             cfg.play_kit_jar = parse_optional_path_value(v);
         }
     }
@@ -309,10 +328,18 @@ impl OsrsService {
             .unwrap_or_default()
     }
 
+    fn cancel_all_pending_captures(&self) {
+        if let Ok(mut map) = self.pending_captures.lock() {
+            map.clear();
+        }
+    }
+
     fn update_state(&self, mutate: impl FnOnce(&mut OsrsSessionState)) -> OsrsSessionState {
-        let mut next = self.state_rx.borrow().clone();
-        mutate(&mut next);
-        let _ = self.state_tx.send(next.clone());
+        let mut next = OsrsSessionState::default();
+        self.state_tx.send_modify(|s| {
+            mutate(s);
+            next = s.clone();
+        });
         let payload = next.to_bounded_json_map();
         self.try_emit_event(EVENT_SESSION_CHANGED, payload);
         next
@@ -328,18 +355,22 @@ impl OsrsService {
         }
     }
 
-    async fn emit_event_reliable(&self, topic: &str, payload: Map<String, Value>) {
+    async fn emit_event_reliable(&self, topic: &str, payload: Map<String, Value>) -> bool {
         let sender = self.event_tx.lock().ok().and_then(|s| s.clone());
-        if let Some(tx) = sender {
-            let _ = tokio::time::timeout(
+        let Some(tx) = sender else {
+            return false;
+        };
+        matches!(
+            tokio::time::timeout(
                 Duration::from_secs(1),
                 tx.send(OutgoingEvent {
                     topic: topic.to_owned(),
                     payload,
                 }),
             )
-            .await;
-        }
+            .await,
+            Ok(Ok(()))
+        )
     }
 
     /// Dispatches a `service.call` action (accepting `"osrs.<action>"`, `"<action>"`,
@@ -355,7 +386,7 @@ impl OsrsService {
             "close" => self.call_close(args).await,
             "status" => Ok(self.current_session_payload()),
             "capture" | "screenshot" => self.call_capture(args).await,
-            "bridge_state" => self.call_bridge_state(args),
+            "bridge_state" => self.call_bridge_state(args).await,
             "bridge_screenshot_ready" => self.call_bridge_screenshot_ready(args),
             other => Err(OsrsError::MethodNotFound(format!(
                 "unknown osrs action '{other}'"
@@ -364,7 +395,7 @@ impl OsrsService {
     }
 
     /// Terminates any active managed RuneLite process group cleanly on daemon shutdown
-    /// (`lifecycle.quit` or `SIGTERM`/`SIGINT`).
+    /// (`lifecycle.quit`, `SIGTERM`/`SIGINT`, `SecurityHalted`, or `CONFLICT`).
     pub async fn shutdown_child(self: &Arc<Self>) {
         let _ = self.close_inner(false).await;
     }
@@ -372,7 +403,6 @@ impl OsrsService {
     async fn call_launch(self: &Arc<Self>) -> Result<Map<String, Value>, OsrsError> {
         let _guard = self.lifecycle_lock.lock().await;
 
-        // Reconcile any previously tracked child that may already have exited.
         {
             let mut slot = self.child.lock().await;
             if let Some(ref mut existing) = *slot {
@@ -391,6 +421,20 @@ impl OsrsService {
                     }
                 }
             }
+        }
+
+        // If an externally launched RuneLite bridge is already connected, stay idempotent.
+        let current = self.current_state();
+        if current.bridge_connected && current.running {
+            let mut out = Map::new();
+            out.insert("launched".to_owned(), Value::Bool(false));
+            out.insert("already_running".to_owned(), Value::Bool(true));
+            out.insert("pid".to_owned(), Value::from(current.pid));
+            out.insert(
+                "session".to_owned(),
+                Value::Object(current.to_bounded_json_map()),
+            );
+            return Ok(out);
         }
 
         self.update_state(|s| s.on_launching(now_unix_ms()));
@@ -442,34 +486,31 @@ impl OsrsService {
         Ok(out)
     }
 
+    // shortcut: 100ms try_wait poll so `osrs.close` can take ownership of `ManagedChild`;
+    // upgrade to a dedicated actor task owning `Child` if sub-100ms exit detection is ever needed.
     fn spawn_exit_monitor(self: &Arc<Self>, expected_pid: u32) {
         let svc = Arc::clone(self);
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_millis(100)).await;
-                let exited = {
-                    let mut slot = svc.child.lock().await;
-                    match slot.as_mut() {
-                        Some(managed) if managed.pid == expected_pid => {
-                            match managed.try_wait() {
-                                Ok(Some(_)) | Err(_) => {
-                                    *slot = None;
-                                    true
+                let mut slot = svc.child.lock().await;
+                match slot.as_mut() {
+                    Some(managed) if managed.pid == expected_pid => match managed.try_wait() {
+                        Ok(Some(_)) | Err(_) => {
+                            *slot = None;
+                            svc.cancel_all_pending_captures();
+                            let _ = svc.update_state(|s| {
+                                if s.pid == expected_pid
+                                    && s.state != SessionLifecycleState::Stopping
+                                {
+                                    s.on_stopped(now_unix_ms());
                                 }
-                                Ok(None) => false,
-                            }
+                            });
+                            return;
                         }
-                        // Taken by `osrs.close` or replaced by a newer launch.
-                        _ => return,
-                    }
-                };
-                if exited {
-                    let _ = svc.update_state(|s| {
-                        if s.pid == expected_pid || s.state != SessionLifecycleState::Stopping {
-                            s.on_stopped(now_unix_ms());
-                        }
-                    });
-                    return;
+                        Ok(None) => {}
+                    },
+                    _ => return,
                 }
             }
         });
@@ -496,6 +537,7 @@ impl OsrsService {
         force: bool,
     ) -> Result<Map<String, Value>, OsrsError> {
         let _guard = self.lifecycle_lock.lock().await;
+        self.cancel_all_pending_captures();
 
         let taken = {
             let mut slot = self.child.lock().await;
@@ -508,7 +550,7 @@ impl OsrsService {
                 let mut payload = Map::new();
                 payload.insert("force".to_owned(), Value::Bool(force));
                 payload.insert("reason".to_owned(), Value::String("osrs.close".to_owned()));
-                self.emit_event_reliable(EVENT_CMD_CLOSE, payload).await;
+                let _ = self.emit_event_reliable(EVENT_CMD_CLOSE, payload).await;
                 let stopped = self.update_state(|s| s.on_stopped(now_unix_ms()));
                 let mut out = Map::new();
                 out.insert("closed".to_owned(), Value::Bool(true));
@@ -538,7 +580,8 @@ impl OsrsService {
         let mut close_payload = Map::new();
         close_payload.insert("force".to_owned(), Value::Bool(force));
         close_payload.insert("pid".to_owned(), Value::from(managed.pid));
-        self.emit_event_reliable(EVENT_CMD_CLOSE, close_payload)
+        let _ = self
+            .emit_event_reliable(EVENT_CMD_CLOSE, close_payload)
             .await;
 
         let cfg = self.snapshot_config();
@@ -581,48 +624,32 @@ impl OsrsService {
             }
         };
 
-        // Validate `out_path` upfront so adversarial inputs always fail with INVALID_PARAMS /
-        // PERMISSION_DENIED even when RuneLite is not currently running.
         let owo_home = self.snapshot_config().effective_owo_home().ok_or_else(|| {
             OsrsError::Unavailable("cannot resolve OWO_HOME for capture storage".to_owned())
         })?;
 
-        let state = self.current_state();
         if let Some(ref raw) = requested_out {
-            // Pre-check path validity before checking runtime state so traversal fails deterministically.
-            owo_ctl::validate_artifact_path(raw)
-                .map_err(|err| OsrsError::InvalidParams(format!("invalid out_path: {err}")))?;
-            let path = Path::new(raw);
-            let is_png = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("png"));
-            if !is_png {
-                return Err(OsrsError::InvalidParams(format!(
-                    "out_path '{raw}' must end with .png"
-                )));
-            }
-            if let Ok(meta) = fs::symlink_metadata(path)
-                && (meta.file_type().is_symlink() || !meta.is_file())
-            {
-                return Err(OsrsError::PermissionDenied(format!(
-                    "out_path '{raw}' refuses symlink or non-regular target"
-                )));
-            }
+            let _ = validate_requested_out_path(raw)?;
         }
 
-        if !state.bridge_connected {
+        if !self.current_state().bridge_connected {
             return Err(OsrsError::Unavailable(
                 "RuneLite bridge is not connected; launch OSRS before capturing".to_owned(),
             ));
         }
 
         let started = Instant::now();
-        let out_path = tokio::task::spawn_blocking(move || {
+        let allocated = tokio::task::spawn_blocking(move || {
             allocate_capture_path(&owo_home, requested_out.as_deref())
         })
         .await
         .map_err(|err| OsrsError::Internal(format!("capture path task failed: {err}")))??;
+
+        let cleanup_allocated = || {
+            if allocated.auto_allocated {
+                remove_regular_file_best_effort(&allocated.path);
+            }
+        };
 
         let seq = CAPTURE_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
         let request_id = format!("osrs-cap-{}-{seq}", now_unix_ms());
@@ -636,7 +663,7 @@ impl OsrsService {
             map.insert(
                 request_id.clone(),
                 PendingCapture {
-                    expected_path: out_path.clone(),
+                    expected_path: allocated.path.clone(),
                     tx,
                 },
             );
@@ -650,20 +677,25 @@ impl OsrsService {
         evt.insert("request_id".to_owned(), Value::String(request_id.clone()));
         evt.insert(
             "out_path".to_owned(),
-            Value::String(out_path.to_string_lossy().into_owned()),
+            Value::String(allocated.path.to_string_lossy().into_owned()),
         );
-        self.emit_event_reliable(EVENT_CMD_SCREENSHOT, evt).await;
+        if !self.emit_event_reliable(EVENT_CMD_SCREENSHOT, evt).await {
+            cleanup_allocated();
+            return Err(OsrsError::Unavailable(
+                "owod event sink disconnected before screenshot command could be queued".to_owned(),
+            ));
+        }
 
         let outcome = match tokio::time::timeout(self.capture_timeout, rx).await {
             Ok(Ok(outcome)) => outcome,
             Ok(Err(_)) => {
-                remove_empty_file_best_effort(&out_path);
+                cleanup_allocated();
                 return Err(OsrsError::Unavailable(
                     "capture cancelled before RuneLite bridge responded".to_owned(),
                 ));
             }
             Err(_) => {
-                remove_empty_file_best_effort(&out_path);
+                cleanup_allocated();
                 return Err(OsrsError::Timeout(format!(
                     "timed out after {}ms waiting for RuneLite bridge screenshot '{request_id}'",
                     self.capture_timeout.as_millis()
@@ -672,22 +704,28 @@ impl OsrsService {
         };
 
         if !outcome.ok {
-            remove_empty_file_best_effort(&out_path);
+            cleanup_allocated();
             let msg = outcome
                 .error
                 .unwrap_or_else(|| "RuneLite bridge screenshot failed".to_owned());
             return Err(OsrsError::Internal(msg));
         }
 
-        let path_for_validate = out_path.clone();
-        let validated =
-            tokio::task::spawn_blocking(move || validate_png_file(&path_for_validate))
-                .await
-                .map_err(|err| OsrsError::Internal(format!("PNG validation task failed: {err}")))??;
+        let path_for_validate = allocated.path.clone();
+        let validated = match tokio::task::spawn_blocking(move || validate_png_file(&path_for_validate))
+            .await
+            .map_err(|err| OsrsError::Internal(format!("PNG validation task failed: {err}")))?
+        {
+            Ok(v) => v,
+            Err(err) => {
+                cleanup_allocated();
+                return Err(err);
+            }
+        };
 
         let render_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         let docked = self.current_state().docked;
-        let capture_result = build_capture_result(&out_path, &validated, docked, render_ms)?;
+        let capture_result = build_capture_result(&allocated.path, &validated, docked, render_ms)?;
 
         match serde_json::to_value(&capture_result) {
             Ok(Value::Object(map)) => Ok(map),
@@ -700,7 +738,10 @@ impl OsrsService {
         }
     }
 
-    fn call_bridge_state(&self, args: &Map<String, Value>) -> Result<Map<String, Value>, OsrsError> {
+    async fn call_bridge_state(
+        &self,
+        args: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, OsrsError> {
         let update = BridgeStateUpdate {
             bridge_connected: parse_opt_bool(args, "bridge_connected")?,
             subtitle: parse_opt_string(args, "subtitle")?,
@@ -712,7 +753,12 @@ impl OsrsService {
             pid: parse_opt_u32(args, "pid")?,
             running: parse_opt_bool(args, "running")?,
         };
-        let next = self.update_state(|s| s.apply_bridge_update(update, now_unix_ms()));
+        if update.bridge_connected == Some(false) {
+            self.cancel_all_pending_captures();
+        }
+        let has_managed_child = self.child.lock().await.is_some();
+        let next =
+            self.update_state(|s| s.apply_bridge_update(update, has_managed_child, now_unix_ms()));
         let mut out = Map::new();
         out.insert("ok".to_owned(), Value::Bool(true));
         out.insert("session".to_owned(), Value::Object(next.to_bounded_json_map()));
@@ -743,7 +789,7 @@ impl OsrsService {
                 .map_err(|_| OsrsError::Internal("pending capture lock poisoned".to_owned()))?;
             if let Some(entry) = map.get(request_id)
                 && let Some(ref rep) = reported_path
-                && Path::new(rep) != entry.expected_path.as_path()
+                && !paths_match_allocated(Path::new(rep), &entry.expected_path)
             {
                 return Err(OsrsError::InvalidParams(format!(
                     "reported out_path '{rep}' does not match allocated capture path"
@@ -769,11 +815,20 @@ impl OsrsService {
     }
 }
 
-fn remove_empty_file_best_effort(path: &Path) {
+fn paths_match_allocated(reported: &Path, expected: &Path) -> bool {
+    if reported == expected {
+        return true;
+    }
+    match (fs::canonicalize(reported), fs::canonicalize(expected)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn remove_regular_file_best_effort(path: &Path) {
     if let Ok(meta) = fs::symlink_metadata(path)
         && !meta.file_type().is_symlink()
         && meta.is_file()
-        && meta.len() == 0
     {
         let _ = fs::remove_file(path);
     }
@@ -898,6 +953,31 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn apply_owod_config_handles_flat_and_nested_overrides_and_clears() {
+        let svc = OsrsService::new(LauncherConfig::default());
+        let mut flat = Map::new();
+        flat.insert("osrs.jre_path".into(), json!("/custom/java"));
+        flat.insert("osrs.repo_dir".into(), json!("/custom/repo"));
+        svc.apply_owod_config(&flat);
+        let snap1 = svc.snapshot_config();
+        assert_eq!(snap1.jre_path.as_deref(), Some(Path::new("/custom/java")));
+        assert_eq!(snap1.repo_dir.as_deref(), Some(Path::new("/custom/repo")));
+
+        let mut nested = Map::new();
+        nested.insert(
+            "osrs".into(),
+            json!({ "jre_path": null, "play_kit_jar": "/custom/kit.jar" }),
+        );
+        svc.apply_owod_config(&nested);
+        let snap2 = svc.snapshot_config();
+        assert!(snap2.jre_path.is_none());
+        assert_eq!(
+            snap2.play_kit_jar.as_deref(),
+            Some(Path::new("/custom/kit.jar"))
+        );
+    }
+
     #[tokio::test]
     async fn concurrent_launch_is_idempotent_single_spawn_and_close_when_stopped_is_idempotent()
     -> Result<(), Box<dyn std::error::Error>> {
@@ -934,11 +1014,9 @@ mod tests {
             ..LauncherConfig::default()
         }));
 
-        // Close when already stopped is idempotent Ok.
         let closed_idle = svc.handle_call("osrs.close", &Map::new()).await?;
         assert_eq!(closed_idle["already_stopped"], Value::Bool(true));
 
-        // Fire 4 concurrent `osrs.launch` calls; exactly 1 child must be spawned.
         let empty = Map::new();
         let (r1, r2, r3, r4) = tokio::join!(
             svc.handle_call("osrs.launch", &empty),
@@ -956,7 +1034,6 @@ mod tests {
         assert!(pid0 > 0);
         assert!(results.iter().all(|r| r["pid"].as_u64() == Some(pid0)));
 
-        // Close cleanly and verify idempotent second close.
         let closed = svc.handle_call("osrs.close", &Map::new()).await?;
         assert_eq!(closed["closed"], Value::Bool(true));
         let closed_again = svc.handle_call("osrs.close", &Map::new()).await?;
@@ -967,7 +1044,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn capture_round_trip_validates_png_and_rejects_corrupt_and_oversized()
+    async fn capture_round_trip_validates_png_cleans_bad_auto_files_and_preserves_existing_out_path()
     -> Result<(), Box<dyn std::error::Error>> {
         let seq = CAPTURE_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
@@ -983,18 +1060,15 @@ mod tests {
                 owo_home: Some(root.join("owo")),
                 ..LauncherConfig::default()
             })
-            .with_capture_timeout(Duration::from_secs(2)),
+            .with_capture_timeout(Duration::from_millis(250)),
         );
         let (evt_tx, mut evt_rx) = mpsc::channel(16);
         svc.attach_event_sink(evt_tx);
 
-        // Mark bridge connected.
         let mut bs = Map::new();
         bs.insert("bridge_connected".to_owned(), Value::Bool(true));
         bs.insert("docked".to_owned(), Value::Bool(true));
         let _ = svc.handle_call("bridge_state", &bs).await?;
-
-        // Drain session.changed event.
         let _ = evt_rx.try_recv();
 
         // 1. Valid PNG round-trip via `capture` alias.
@@ -1029,7 +1103,7 @@ mod tests {
         assert_eq!(cap_res["display_mode"], Value::String("docked".to_owned()));
         assert_eq!(cap_res["sha256"], Value::String(owo_ctl::sha256_hex(&png)));
 
-        // 2. Corrupt PNG rejected.
+        // 2. Corrupt auto-allocated PNG is rejected AND cleaned up from disk.
         let svc_clone2 = Arc::clone(&svc);
         let cap_task2 =
             tokio::spawn(async move { svc_clone2.handle_call("osrs.screenshot", &Map::new()).await });
@@ -1053,6 +1127,30 @@ mod tests {
         ready2.insert("ok".to_owned(), Value::Bool(true));
         let _ = svc.handle_call("bridge_screenshot_ready", &ready2).await?;
         assert!(cap_task2.await?.is_err());
+        assert!(!Path::new(&out_path2).exists(), "corrupt auto-allocated PNG should be removed");
+
+        // 3. Pre-existing user `--out` PNG is preserved if capture times out.
+        let user_png = root.join("keep-me.png");
+        fs::write(&user_png, &png)?;
+        let mut out_args = Map::new();
+        out_args.insert(
+            "out_path".to_owned(),
+            Value::String(user_png.to_string_lossy().into_owned()),
+        );
+        assert!(svc.handle_call("osrs.capture", &out_args).await.is_err());
+        assert_eq!(fs::read(&user_png)?, png);
+
+        // 4. Detached event sink fails fast with Unavailable (not Timeout).
+        svc.on_owod_disconnected();
+        let mut bs2 = Map::new();
+        bs2.insert("bridge_connected".to_owned(), Value::Bool(true));
+        let _ = svc.handle_call("bridge_state", &bs2).await?;
+        let err = svc
+            .handle_call("osrs.capture", &Map::new())
+            .await
+            .err()
+            .ok_or("expected unavailable error")?;
+        assert_eq!(err.code(), owo_ctl::ErrorCode::Unavailable);
 
         let _ = fs::remove_dir_all(&root);
         Ok(())

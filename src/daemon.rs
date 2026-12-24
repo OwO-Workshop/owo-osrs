@@ -3,17 +3,18 @@
 //! Outbound-only `AF_UNIX` `owod` v2 daemon session (`u32 BE` length-prefixed JSON):
 //! verified `owo-ctl` transport connect (`0700`/`0600` modes, symlink refusal, `SO_NOSIGPIPE`,
 //! `getpeereid`/`LOCAL_PEERTOKEN`/Team-ID peer auth, cold-`launchd` post-`hello` re-verification,
-//! terminal `SecurityHalted`) -> `hello` -> `service.register` -> `config.get` -> `state.publish`
-//! -> concurrent `service.call` + reactive `events.emit` / `state.publish` loop.
+//! terminal `SecurityHalted`) -> `hello` -> `config.get` -> `events.subscribe` (`config.changed`)
+//! -> `service.register` -> `state.publish` -> concurrent `service.call` + reactive
+//! `events.emit` / `state.publish` / live `config.changed` loop.
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use owo_ctl::error::{CtlError, ErrorObject};
+use owo_ctl::error::{CtlError, ErrorCode, ErrorObject};
 use owo_ctl::peer::{PeerAuthPolicy, VerifiedPeer};
 use owo_ctl::stream::{StreamFdKind, StreamTransport};
 use owo_ctl::{
@@ -21,10 +22,12 @@ use owo_ctl::{
     is_launchd_socket_activation_peer,
 };
 use serde_json::{Map, Value, json};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
+use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{Semaphore, mpsc, watch};
 
+use crate::bridge_stdio::{RawFrameReader, write_raw_frame};
 use crate::error::DaemonError;
 use crate::service::{OsrsService, OutgoingEvent, osrs_ability_manifest};
 use crate::state::{OSRS_SERVICE_ID, OSRS_SESSION_STATE_KEY, OsrsSessionState};
@@ -46,16 +49,13 @@ const MAX_ERROR_MESSAGE_BYTES: usize = 1_024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
 const STREAM_FD_RECV_TIMEOUT: Duration = Duration::from_secs(2);
+const SHUTDOWN_WRITE_TIMEOUT: Duration = Duration::from_millis(500);
 const OUTBOUND_QUEUE_CAP: usize = 64;
 
 static INSTANCE_SEQ: AtomicU64 = AtomicU64::new(1);
-static SHUTDOWN_PIPE_WR_FD: AtomicI32 = AtomicI32::new(-1);
-static SHUTDOWN_SIGNALLED: AtomicBool = AtomicBool::new(false);
-static SHUTDOWN_PIPE: OnceLock<(
-    std::os::unix::net::UnixStream,
-    std::os::unix::net::UnixStream,
-)> = OnceLock::new();
 
+// shortcut: unjittered exponential backoff without EVFILT_VNODE socket wake is sufficient for a
+// single on-demand local daemon; upgrade to `owo_ctl::ReconnectMachine` if fleet jitter is needed.
 /// Exponential-backoff configuration for `owod` socket reconnection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ReconnectConfig {
@@ -177,57 +177,23 @@ fn truncate_error_message(msg: &str) -> &str {
     if end == 0 { "error" } else { &msg[..end] }
 }
 
-fn decode_json_frame_payload(buf: &[u8]) -> Result<Value, DaemonError> {
-    if buf.is_empty() {
-        return Err(CtlError::InvalidFrame("zero-length payload is forbidden".into()).into());
-    }
-    if matches!(buf.last(), Some(b'\n' | b'\r')) {
-        return Err(
-            CtlError::InvalidFrame("trailing CR/LF is forbidden on wire frames".into()).into(),
-        );
-    }
-    let text = std::str::from_utf8(buf)
-        .map_err(|err| CtlError::InvalidUtf8(format!("invalid UTF-8 payload: {err}")))?;
-    owo_ctl::codec::check_json_depth(buf, MAX_JSON_DEPTH)?;
-    Ok(serde_json::from_str(text)?)
-}
-
-/// Writes a single `u32 BE` length-prefixed JSON frame validated via `owo_ctl::codec`.
+/// Writes a single `u32 BE` length-prefixed JSON frame via the shared raw codec.
 pub async fn write_json_frame<W: AsyncWrite + Unpin>(
     writer: &mut W,
     value: &Value,
 ) -> Result<(), DaemonError> {
     let bytes = serde_json::to_vec(value)?;
-    let len = u32::try_from(bytes.len()).map_err(|_| CtlError::FrameTooLarge {
-        len: bytes.len(),
-        max: MAX_FRAME_BYTES,
-    })?;
-    let _ = owo_ctl::codec::validate_frame_len(len, MAX_FRAME_BYTES)?;
-    writer.write_all(&len.to_be_bytes()).await?;
-    writer.write_all(&bytes).await?;
-    writer.flush().await?;
-    Ok(())
-}
-
-/// Reads a single `u32 BE` length-prefixed JSON frame, returning `Ok(None)` on clean EOF.
-pub async fn read_json_frame(stream: &mut UnixStream) -> Result<Option<Value>, DaemonError> {
-    FrameReader::new().next_frame(stream).await
+    write_raw_frame(writer, &bytes).await
 }
 
 struct FrameReader {
-    header: [u8; 4],
-    header_pos: usize,
-    body: Vec<u8>,
-    body_pos: usize,
+    raw: RawFrameReader,
 }
 
 impl FrameReader {
     fn new() -> Self {
         Self {
-            header: [0u8; 4],
-            header_pos: 0,
-            body: Vec::new(),
-            body_pos: 0,
+            raw: RawFrameReader::new(),
         }
     }
 
@@ -235,50 +201,10 @@ impl FrameReader {
         &mut self,
         reader: &mut R,
     ) -> Result<Option<Value>, DaemonError> {
-        loop {
-            if self.header_pos < 4 {
-                let n = reader.read(&mut self.header[self.header_pos..]).await?;
-                if n == 0 {
-                    if self.header_pos == 0 {
-                        return Ok(None);
-                    }
-                    return Err(DaemonError::Io(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "truncated JSON frame header at EOF",
-                    )));
-                }
-                self.header_pos += n;
-                if self.header_pos < 4 {
-                    continue;
-                }
-                let word = u32::from_be_bytes(self.header);
-                let len = match owo_ctl::codec::validate_frame_len(word, MAX_FRAME_BYTES) {
-                    Ok(len) => len,
-                    Err(err) => {
-                        self.header_pos = 0;
-                        return Err(err.into());
-                    }
-                };
-                self.body.resize(len, 0);
-                self.body_pos = 0;
-            }
-
-            let n = reader.read(&mut self.body[self.body_pos..]).await?;
-            if n == 0 {
-                return Err(DaemonError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated JSON frame body at EOF",
-                )));
-            }
-            self.body_pos += n;
-            if self.body_pos == self.body.len() {
-                let res = decode_json_frame_payload(&self.body);
-                self.header_pos = 0;
-                self.body_pos = 0;
-                self.body.clear();
-                return res.map(Some);
-            }
-        }
+        let Some(bytes) = self.raw.next_frame(reader).await? else {
+            return Ok(None);
+        };
+        Ok(Some(serde_json::from_slice(&bytes)?))
     }
 }
 
@@ -498,7 +424,7 @@ async fn perform_handshake(
     let version = env!("CARGO_PKG_VERSION");
     let instance_id = generate_instance_id(pid);
 
-    // Client request IDs must be strictly odd (1, 3, 5, ...) per owo-ctl v2 parity rules.
+    // Client request IDs must be strictly odd (1, 3, 5, 7, ...) per owo-ctl v2 parity rules.
     send_request_expect_ok(
         frame_reader,
         stream,
@@ -512,25 +438,41 @@ async fn perform_handshake(
         let _verified = reverify_post_hello_peer_async(stream, initial_peer, policy).await?;
     }
 
+    // Fetch `osrs.*` config overrides and subscribe to `config.changed` BEFORE `service.register`
+    // so no inbound `service.call` can race ahead of handshake responses, and propagate any
+    // security or transport error fail-closed.
+    match send_request_expect_ok(frame_reader, stream, 3, "config.get", json!({})).await {
+        Ok(cfg_resp) => apply_config_get_response(service, &cfg_resp),
+        Err(err) if err.is_security_halted() || matches!(err, DaemonError::Io(_) | DaemonError::Protocol(_)) => {
+            return Err(err);
+        }
+        Err(_) => {}
+    }
+
+    match send_request_expect_ok(
+        frame_reader,
+        stream,
+        5,
+        "events.subscribe",
+        json!({ "topics": ["config.changed"] }),
+    )
+    .await
+    {
+        Ok(_) => {}
+        Err(err) if err.is_security_halted() || matches!(err, DaemonError::Io(_) | DaemonError::Protocol(_)) => {
+            return Err(err);
+        }
+        Err(_) => {}
+    }
+
     send_request_expect_ok(
         frame_reader,
         stream,
-        3,
+        7,
         "service.register",
         build_register_params(pid, version),
     )
     .await?;
-
-    // Best-effort initial fetch of `osrs.*` config overrides from owod.
-    if let Ok(cfg_resp) =
-        send_request_expect_ok(frame_reader, stream, 5, "config.get", json!({})).await
-        && let Some(cfg_map) = cfg_resp
-            .get("result")
-            .and_then(|r| r.get("config"))
-            .and_then(Value::as_object)
-    {
-        service.apply_owod_config(cfg_map);
-    }
 
     let mut state_rx = service.state_receiver();
     let _ = state_rx.borrow_and_update();
@@ -538,6 +480,72 @@ async fn perform_handshake(
     write_json_frame(stream, &build_state_publish_notify(&initial_payload)).await?;
 
     Ok((state_rx, initial_payload))
+}
+
+fn apply_config_get_response(service: &Arc<OsrsService>, resp: &Value) {
+    if let Some(cfg_map) = resp
+        .get("result")
+        .and_then(|r| r.get("config"))
+        .and_then(Value::as_object)
+    {
+        service.apply_owod_config(cfg_map);
+    }
+}
+
+fn config_changed_touches_osrs(params: &Map<String, Value>) -> bool {
+    let payload = params
+        .get("payload")
+        .and_then(Value::as_object)
+        .unwrap_or(params);
+    let Some(keys) = payload.get("changed_keys").and_then(Value::as_array) else {
+        return true;
+    };
+    keys.iter()
+        .filter_map(Value::as_str)
+        .any(|k| k.starts_with("osrs."))
+}
+
+/// Runs `service.shutdown_child()` while reliably draining any queued `osrs.cmd.close` events
+/// onto `stream` (with bounded write timeouts) before closing the socket.
+async fn shutdown_session_and_drain(
+    service: &Arc<OsrsService>,
+    stream: &mut UnixStream,
+    evt_rx: &mut mpsc::Receiver<OutgoingEvent>,
+) {
+    let svc = Arc::clone(service);
+    let mut shutdown_task = tokio::spawn(async move {
+        svc.shutdown_child().await;
+    });
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    loop {
+        tokio::select! {
+            biased;
+            Some(evt) = evt_rx.recv() => {
+                let _ = tokio::time::timeout(
+                    SHUTDOWN_WRITE_TIMEOUT,
+                    write_json_frame(stream, &build_event_emit_notify(&evt)),
+                )
+                .await;
+            }
+            _ = &mut shutdown_task => break,
+            _ = tokio::time::sleep_until(deadline) => {
+                shutdown_task.abort();
+                break;
+            }
+        }
+    }
+
+    // Drain any final queued `osrs.cmd.close` / `osrs.session.changed` events emitted right before
+    // `shutdown_task` completed.
+    while let Ok(evt) = evt_rx.try_recv() {
+        let _ = tokio::time::timeout(
+            SHUTDOWN_WRITE_TIMEOUT,
+            write_json_frame(stream, &build_event_emit_notify(&evt)),
+        )
+        .await;
+    }
+    let _ = stream.shutdown().await;
 }
 
 async fn run_daemon_session_inner(
@@ -572,29 +580,15 @@ async fn run_daemon_session_inner(
     let (evt_tx, mut evt_rx) = mpsc::channel::<OutgoingEvent>(OUTBOUND_QUEUE_CAP);
     let (res_tx, mut res_rx) = mpsc::channel::<Value>(OUTBOUND_QUEUE_CAP);
     let inflight = Arc::new(Semaphore::new(MAX_INFLIGHT_REQUESTS));
+    let mut next_client_req_id: u64 = 9;
+    let mut pending_config_get_id: Option<u64> = None;
     service.attach_event_sink(evt_tx);
 
     let outcome = loop {
         tokio::select! {
             biased;
             () = wait_shutdown(shutdown) => {
-                // Emit `osrs.cmd.close` on the live socket before tearing down the process group.
-                let svc_for_shutdown = Arc::clone(service);
-                let shutdown_task = tokio::spawn(async move {
-                    svc_for_shutdown.shutdown_child().await;
-                });
-                // Pump outbound `osrs.cmd.close` events briefly while shutdown completes.
-                let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-                while !shutdown_task.is_finished() && tokio::time::Instant::now() < deadline {
-                    tokio::select! {
-                        Some(evt) = evt_rx.recv() => {
-                            let _ = write_json_frame(&mut stream, &build_event_emit_notify(&evt)).await;
-                        }
-                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-                    }
-                }
-                let _ = shutdown_task.await;
-                let _ = stream.shutdown().await;
+                shutdown_session_and_drain(service, &mut stream, &mut evt_rx).await;
                 break Ok(SessionOutcome::Shutdown);
             }
             Some(evt) = evt_rx.recv() => {
@@ -642,6 +636,16 @@ async fn run_daemon_session_inner(
                             break Err(err);
                         }
                     }
+                    "res" => {
+                        if let Some(id) = frame.get("id").and_then(Value::as_u64)
+                            && pending_config_get_id == Some(id)
+                        {
+                            pending_config_get_id = None;
+                            if frame.get("ok").and_then(Value::as_bool) == Some(true) {
+                                apply_config_get_response(service, &frame);
+                            }
+                        }
+                    }
                     "notify" => {
                         let method = frame.get("method").and_then(Value::as_str).unwrap_or("");
                         let params = frame
@@ -655,28 +659,30 @@ async fn run_daemon_session_inner(
                                     break Err(err);
                                 }
                             }
-                            "config.changed" => {
-                                apply_config_changed_notify(service, &params);
+                            "event.emit" | "events.emit" => {
+                                if params.get("topic").and_then(Value::as_str) == Some("config.changed")
+                                    && config_changed_touches_osrs(&params)
+                                    && pending_config_get_id.is_none()
+                                {
+                                    let req_id = next_client_req_id;
+                                    next_client_req_id = next_client_req_id.saturating_add(2);
+                                    pending_config_get_id = Some(req_id);
+                                    let req = json!({
+                                        "type": "req",
+                                        "id": req_id,
+                                        "method": "config.get",
+                                        "params": {},
+                                    });
+                                    if let Err(err) = write_json_frame(&mut stream, &req).await {
+                                        break Err(err);
+                                    }
+                                }
                             }
                             "hub.draining" => {
                                 break Ok(SessionOutcome::Disconnected);
                             }
                             "lifecycle.quit" => {
-                                let svc_for_quit = Arc::clone(service);
-                                let quit_task = tokio::spawn(async move {
-                                    svc_for_quit.shutdown_child().await;
-                                });
-                                let deadline = tokio::time::Instant::now() + Duration::from_secs(6);
-                                while !quit_task.is_finished() && tokio::time::Instant::now() < deadline {
-                                    tokio::select! {
-                                        Some(evt) = evt_rx.recv() => {
-                                            let _ = write_json_frame(&mut stream, &build_event_emit_notify(&evt)).await;
-                                        }
-                                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
-                                    }
-                                }
-                                let _ = quit_task.await;
-                                let _ = stream.shutdown().await;
+                                shutdown_session_and_drain(service, &mut stream, &mut evt_rx).await;
                                 break Ok(SessionOutcome::Shutdown);
                             }
                             _ => {}
@@ -705,9 +711,6 @@ async fn run_daemon_session_inner(
                                 .cloned()
                                 .unwrap_or_else(Map::new);
 
-                            // Spawn each `service.call` concurrently (bounded by `MAX_INFLIGHT_REQUESTS`)
-                            // so `osrs.capture` can await `bridge_screenshot_ready` without deadlocking
-                            // the socket read loop.
                             let Ok(permit) = Arc::clone(&inflight).try_acquire_owned() else {
                                 if let Err(err) = write_json_frame(
                                     &mut stream,
@@ -716,7 +719,7 @@ async fn run_daemon_session_inner(
                                         "id": id,
                                         "ok": false,
                                         "error": {
-                                            "code": "UNAVAILABLE",
+                                            "code": ErrorCode::TooManyInflight.as_str(),
                                             "message": "too many concurrent in-flight service.call requests",
                                         },
                                     }),
@@ -746,7 +749,7 @@ async fn run_daemon_session_inner(
                                             "id": id,
                                             "ok": false,
                                             "error": {
-                                                "code": err.code(),
+                                                "code": err.code().as_str(),
                                                 "message": truncate_error_message(&msg),
                                             },
                                         })
@@ -763,7 +766,7 @@ async fn run_daemon_session_inner(
                                     "id": id,
                                     "ok": false,
                                     "error": {
-                                        "code": "METHOD_NOT_FOUND",
+                                        "code": ErrorCode::MethodNotFound.as_str(),
                                         "message": truncate_error_message(&msg),
                                     },
                                 }),
@@ -780,22 +783,8 @@ async fn run_daemon_session_inner(
         }
     };
 
-    service.detach_event_sink();
+    service.on_owod_disconnected();
     outcome
-}
-
-fn apply_config_changed_notify(service: &Arc<OsrsService>, params: &Map<String, Value>) {
-    if let Some(patch) = params.get("values").and_then(Value::as_object) {
-        service.apply_owod_config(patch);
-        return;
-    }
-    if let Some(key) = params.get("key").and_then(Value::as_str)
-        && let Some(val) = params.get("value")
-    {
-        let mut single = Map::new();
-        single.insert(key.to_owned(), val.clone());
-        service.apply_owod_config(&single);
-    }
 }
 
 async fn sleep_or_shutdown(delay: Duration, shutdown: &mut watch::Receiver<bool>) -> bool {
@@ -834,18 +823,14 @@ pub async fn connect_and_run_with_shutdown_and_policy(
     service.set_socket_path(socket_path.to_path_buf());
     let mut backoff = config.initial_backoff;
 
-    loop {
+    let final_res = loop {
         if *shutdown.borrow() {
-            service.shutdown_child().await;
-            return Ok(());
+            break Ok(());
         }
 
         let (stream, peer) = tokio::select! {
             biased;
-            () = wait_shutdown(&mut shutdown) => {
-                service.shutdown_child().await;
-                return Ok(());
-            }
+            () = wait_shutdown(&mut shutdown) => break Ok(()),
             res = connect_verified_async(socket_path, &policy) => match res {
                 Ok(pair) => pair,
                 Err(err) if err.is_security_halted() => {
@@ -853,7 +838,7 @@ pub async fn connect_and_run_with_shutdown_and_policy(
                         "owo-osrsd: security halt connecting to {}: {err}",
                         socket_path.display()
                     );
-                    return Err(err);
+                    break Err(err);
                 }
                 Err(err) => {
                     eprintln!(
@@ -862,8 +847,7 @@ pub async fn connect_and_run_with_shutdown_and_policy(
                         backoff.as_millis()
                     );
                     if sleep_or_shutdown(backoff, &mut shutdown).await {
-                        service.shutdown_child().await;
-                        return Ok(());
+                        break Ok(());
                     }
                     backoff = next_backoff(backoff, config.max_backoff);
                     continue;
@@ -881,20 +865,20 @@ pub async fn connect_and_run_with_shutdown_and_policy(
         )
         .await
         {
-            Ok(SessionOutcome::Shutdown) => return Ok(()),
+            Ok(SessionOutcome::Shutdown) => break Ok(()),
             Err(err) if err.is_security_halted() => {
                 eprintln!(
                     "owo-osrsd: security halt during owod session on {}: {err}",
                     socket_path.display()
                 );
-                return Err(err);
+                break Err(err);
             }
             Err(DaemonError::Ctl(ref ctl)) if is_conflict_error(ctl) => {
                 eprintln!(
                     "owo-osrsd: duplicate service registration conflict on {}; exiting cleanly ({ctl})",
                     socket_path.display()
                 );
-                return Ok(());
+                break Ok(());
             }
             outcome => {
                 if handshaken {
@@ -907,107 +891,30 @@ pub async fn connect_and_run_with_shutdown_and_policy(
                     );
                 }
                 if sleep_or_shutdown(backoff, &mut shutdown).await {
-                    service.shutdown_child().await;
-                    return Ok(());
+                    break Ok(());
                 }
                 backoff = next_backoff(backoff, config.max_backoff);
             }
         }
-    }
-}
-
-#[cfg(target_os = "macos")]
-unsafe fn errno_ptr() -> *mut libc::c_int {
-    // SAFETY: macOS libc exports `__error` returning thread-local errno storage.
-    unsafe { libc::__error() }
-}
-
-#[cfg(not(target_os = "macos"))]
-unsafe fn errno_ptr() -> *mut libc::c_int {
-    // SAFETY: POSIX/Linux libc exports `__errno_location` returning thread-local errno storage.
-    unsafe { libc::__errno_location() }
-}
-
-extern "C" fn handle_shutdown_signal(_sig: libc::c_int) {
-    // SAFETY: preserving thread-local errno across async-signal-safe `libc::write`.
-    let saved_errno = unsafe { *errno_ptr() };
-    SHUTDOWN_SIGNALLED.store(true, Ordering::SeqCst);
-    let fd = SHUTDOWN_PIPE_WR_FD.load(Ordering::Acquire);
-    if fd >= 0 {
-        let byte = [1u8];
-        // SAFETY: `libc::write` is POSIX async-signal-safe; `fd` is a process-lifetime non-blocking
-        // local socket write end stored in `SHUTDOWN_PIPE`.
-        unsafe {
-            let _ = libc::write(fd, byte.as_ptr().cast(), 1);
-        }
-    }
-    // SAFETY: restoring thread-local errno before returning from signal handler.
-    unsafe {
-        *errno_ptr() = saved_errno;
-    }
-}
-
-struct ShutdownSignalGuard {
-    watcher_task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for ShutdownSignalGuard {
-    fn drop(&mut self) {
-        self.watcher_task.abort();
-    }
-}
-
-// shortcut: uses raw libc::sigaction + self-pipe because Cargo.toml keeps tokio's "signal" feature off;
-// upgrade to tokio::signal::unix when Cargo.toml enables tokio's "signal" feature.
-fn install_shutdown_signal_watcher() -> io::Result<(ShutdownSignalGuard, watch::Receiver<bool>)> {
-    let (read_ref, write_ref) = match SHUTDOWN_PIPE.get() {
-        Some(pair) => pair,
-        None => {
-            let (read_std, write_std) = std::os::unix::net::UnixStream::pair()?;
-            read_std.set_nonblocking(true)?;
-            write_std.set_nonblocking(true)?;
-            SHUTDOWN_PIPE.get_or_init(|| (read_std, write_std))
-        }
     };
-    let mut read_async = UnixStream::from_std(read_ref.try_clone()?)?;
-    SHUTDOWN_PIPE_WR_FD.store(write_ref.as_raw_fd(), Ordering::Release);
 
-    // SAFETY: `handle_shutdown_signal` performs only async-signal-safe atomic ops, errno
-    // save/restore, and non-blocking `libc::write`.
-    unsafe {
-        let mut sa: libc::sigaction = std::mem::zeroed();
-        let mut prev_term: libc::sigaction = std::mem::zeroed();
-        sa.sa_sigaction = handle_shutdown_signal as *const () as usize;
-        sa.sa_flags = libc::SA_RESTART;
-        libc::sigemptyset(&raw mut sa.sa_mask);
-        if libc::sigaction(libc::SIGTERM, &raw const sa, &raw mut prev_term) != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut()) != 0 {
-            let err = io::Error::last_os_error();
-            let _ = libc::sigaction(libc::SIGTERM, &raw const prev_term, std::ptr::null_mut());
-            return Err(err);
-        }
-    }
+    // Always clean up any managed RuneLite process group on daemon exit (shutdown, CONFLICT, or SecurityHalted).
+    service.shutdown_child().await;
+    final_res
+}
 
-    let already_signalled = SHUTDOWN_SIGNALLED.load(Ordering::SeqCst);
-    let (shutdown_tx, shutdown_rx) = watch::channel(already_signalled);
-
-    let watcher_task = tokio::spawn(async move {
-        let mut buf = [0u8; 16];
-        loop {
-            match read_async.read(&mut buf).await {
-                Ok(n) if n > 0 => {
-                    let _ = shutdown_tx.send(true);
-                    break;
-                }
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Ok(_) | Err(_) => break,
-            }
+fn spawn_shutdown_signal_watcher() -> io::Result<watch::Receiver<bool>> {
+    let mut sigterm = signal(SignalKind::terminate())?;
+    let mut sigint = signal(SignalKind::interrupt())?;
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = sigterm.recv() => {}
+            _ = sigint.recv() => {}
         }
+        let _ = shutdown_tx.send(true);
     });
-
-    Ok((ShutdownSignalGuard { watcher_task }, shutdown_rx))
+    Ok(shutdown_rx)
 }
 
 /// Connects outbound-only to `socket_path` over `AF_UNIX`, reconnects with exponential backoff,
@@ -1016,7 +923,7 @@ pub async fn connect_and_run(
     socket_path: &Path,
     service: Arc<OsrsService>,
 ) -> Result<(), DaemonError> {
-    let (_guard, shutdown_rx) = install_shutdown_signal_watcher()?;
+    let shutdown_rx = spawn_shutdown_signal_watcher()?;
     connect_and_run_with_shutdown(socket_path, service, ReconnectConfig::default(), shutdown_rx)
         .await
 }
@@ -1024,7 +931,10 @@ pub async fn connect_and_run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::launcher::LauncherConfig;
     use owo_ctl::peer::{CallerOrigin, PeerCodeSigningIdentity};
+    use std::fs::{self, Permissions};
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     #[test]
     fn hello_and_register_params_conform_to_owod_v2_contract() {
@@ -1086,6 +996,46 @@ mod tests {
             Ok(signed_user_peer.clone())
         })?;
         assert_eq!(ok.pid, 9999);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn security_halted_symlink_socket_halts_immediately_without_retry()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let seq = INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = PathBuf::from(format!("/tmp/owo-osrs-sec-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        fs::set_permissions(&dir, Permissions::from_mode(0o700))?;
+
+        let real_sock = dir.join("real.sock");
+        fs::write(&real_sock, b"")?;
+        let sym_sock = dir.join("owod.sock");
+        symlink(&real_sock, &sym_sock)?;
+
+        let svc = Arc::new(OsrsService::new(LauncherConfig::default()));
+        let (_tx, rx) = watch::channel(false);
+        let cfg = ReconnectConfig {
+            initial_backoff: Duration::from_secs(30),
+            max_backoff: Duration::from_secs(60),
+        };
+        let res = tokio::time::timeout(
+            Duration::from_secs(2),
+            connect_and_run_with_shutdown_and_policy(
+                &sym_sock,
+                svc,
+                cfg,
+                PeerAuthPolicy::default(),
+                rx,
+            ),
+        )
+        .await?;
+        assert!(
+            matches!(res, Err(DaemonError::SecurityHalted(_))),
+            "expected SecurityHalted on symlink socket, got {res:?}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

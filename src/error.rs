@@ -4,12 +4,12 @@
 
 use std::io;
 
-use owo_ctl::error::CtlError;
+use owo_ctl::error::{CtlError, ErrorCode};
 use owo_ctl::is_security_error;
 use thiserror::Error;
 
-/// Domain error returned by `OsrsService` actions, mapped to canonical `SCREAMING_SNAKE_CASE`
-/// `owo-ctl` error codes.
+/// Domain error returned by `OsrsService` actions, mapped at compile time to canonical
+/// `owo_ctl::ErrorCode` wire variants.
 #[derive(Debug, Error)]
 pub enum OsrsError {
     #[error("invalid parameters: {0}")]
@@ -20,8 +20,6 @@ pub enum OsrsError {
     MethodNotFound(String),
     #[error("unavailable: {0}")]
     Unavailable(String),
-    #[error("conflict: {0}")]
-    Conflict(String),
     #[error("timed out: {0}")]
     Timeout(String),
     #[error("permission denied: {0}")]
@@ -31,18 +29,16 @@ pub enum OsrsError {
 }
 
 impl OsrsError {
-    /// Returns the canonical `SCREAMING_SNAKE_CASE` wire error code.
+    /// Returns the canonical `owo-ctl` v2 wire [`ErrorCode`].
     #[must_use]
-    pub const fn code(&self) -> &'static str {
+    pub const fn code(&self) -> ErrorCode {
         match self {
-            Self::InvalidParams(_) => "INVALID_PARAMS",
-            Self::NotFound(_) => "NOT_FOUND",
-            Self::MethodNotFound(_) => "METHOD_NOT_FOUND",
-            Self::Unavailable(_) => "UNAVAILABLE",
-            Self::Conflict(_) => "CONFLICT",
-            Self::Timeout(_) => "TIMEOUT",
-            Self::PermissionDenied(_) => "PERMISSION_DENIED",
-            Self::Internal(_) => "INTERNAL_ERROR",
+            Self::InvalidParams(_) => ErrorCode::InvalidParams,
+            Self::NotFound(_) | Self::Unavailable(_) => ErrorCode::Unavailable,
+            Self::MethodNotFound(_) => ErrorCode::MethodNotFound,
+            Self::Timeout(_) => ErrorCode::Timeout,
+            Self::PermissionDenied(_) => ErrorCode::Forbidden,
+            Self::Internal(_) => ErrorCode::InternalError,
         }
     }
 }

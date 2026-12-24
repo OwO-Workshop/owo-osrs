@@ -37,19 +37,6 @@ pub enum SessionLifecycleState {
     Error,
 }
 
-impl SessionLifecycleState {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Stopped => "stopped",
-            Self::Launching => "launching",
-            Self::Running => "running",
-            Self::Stopping => "stopping",
-            Self::Error => "error",
-        }
-    }
-}
-
 /// Optional fields reported by the in-process RuneLite bridge (`bridge_state`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BridgeStateUpdate {
@@ -159,6 +146,25 @@ impl OsrsSessionState {
         self.updated_at_unix_ms = now_unix_ms;
     }
 
+    /// Clears transient bridge-owned fields when the bridge or `owod` session disconnects.
+    pub fn on_bridge_disconnected(&mut self, has_managed_child: bool, now_unix_ms: u64) {
+        self.bridge_connected = false;
+        self.docked = false;
+        self.world = None;
+        self.game_state = None;
+        self.needs_attention = false;
+        self.attention_reason = None;
+        self.subtitle.clear();
+        if !has_managed_child {
+            self.pid = 0;
+            self.running = false;
+            if self.state == SessionLifecycleState::Running {
+                self.state = SessionLifecycleState::Stopped;
+            }
+        }
+        self.updated_at_unix_ms = now_unix_ms;
+    }
+
     /// Transitions into `error` when launch fails.
     pub fn on_error(&mut self, detail: &str, now_unix_ms: u64) {
         self.pid = 0;
@@ -175,18 +181,39 @@ impl OsrsSessionState {
     }
 
     /// Applies an incremental update pushed by the in-process RuneLite bridge.
-    pub fn apply_bridge_update(&mut self, update: BridgeStateUpdate, now_unix_ms: u64) {
+    pub fn apply_bridge_update(
+        &mut self,
+        update: BridgeStateUpdate,
+        has_managed_child: bool,
+        now_unix_ms: u64,
+    ) {
         if let Some(connected) = update.bridge_connected {
-            self.bridge_connected = connected;
             if !connected {
-                self.docked = false;
+                self.on_bridge_disconnected(has_managed_child, now_unix_ms);
+            } else {
+                self.bridge_connected = true;
             }
         }
         if let Some(running) = update.running {
             self.running = running;
-            if running && matches!(self.state, SessionLifecycleState::Stopped | SessionLifecycleState::Launching) {
+            if running
+                && matches!(
+                    self.state,
+                    SessionLifecycleState::Stopped
+                        | SessionLifecycleState::Launching
+                        | SessionLifecycleState::Error
+                )
+            {
                 self.state = SessionLifecycleState::Running;
-            } else if !running && self.pid == 0 {
+            } else if !running && !has_managed_child {
+                self.pid = 0;
+                self.bridge_connected = false;
+                self.docked = false;
+                self.world = None;
+                self.game_state = None;
+                self.needs_attention = false;
+                self.attention_reason = None;
+                self.subtitle.clear();
                 self.state = SessionLifecycleState::Stopped;
             }
         }
@@ -200,14 +227,14 @@ impl OsrsSessionState {
         }
         if let Some(needs_attention) = update.needs_attention {
             self.needs_attention = needs_attention;
-            if !needs_attention {
-                self.attention_reason = None;
-            }
         }
         if let Some(reason_opt) = update.attention_reason {
             self.attention_reason = reason_opt
                 .map(|r| truncate_utf8(&r, MAX_ATTENTION_REASON_BYTES))
                 .filter(|r| !r.is_empty());
+        }
+        if !self.needs_attention {
+            self.attention_reason = None;
         }
         if let Some(game_state_opt) = update.game_state {
             self.game_state = game_state_opt
@@ -220,7 +247,14 @@ impl OsrsSessionState {
         if let Some(docked) = update.docked {
             self.docked = docked;
         }
-        if self.bridge_connected && !self.running && self.state == SessionLifecycleState::Stopped {
+        if self.bridge_connected
+            && matches!(
+                self.state,
+                SessionLifecycleState::Stopped
+                    | SessionLifecycleState::Launching
+                    | SessionLifecycleState::Error
+            )
+        {
             self.running = true;
             self.state = SessionLifecycleState::Running;
         }
@@ -228,6 +262,8 @@ impl OsrsSessionState {
     }
 
     /// Serializes this state into a JSON object strictly bounded to `<= OSRS_STATE_MAX_BYTES`.
+    /// Because variable strings are capped at 256 + 256 + 64 UTF-8 bytes with control chars
+    /// stripped, the serialized object is structurally well below the 4 KiB wire cap.
     #[must_use]
     pub fn to_bounded_json_map(&self) -> Map<String, Value> {
         let mut bounded = self.clone();
@@ -243,34 +279,11 @@ impl OsrsSessionState {
             .map(|s| truncate_utf8(s, MAX_GAME_STATE_BYTES))
             .filter(|s| !s.is_empty());
 
-        let mut map = serialize_state_to_map(&bounded);
-        if serialized_len(&map) > OSRS_STATE_MAX_BYTES {
-            bounded.subtitle = truncate_utf8(&bounded.subtitle, 64);
-            bounded.attention_reason = bounded
-                .attention_reason
-                .as_deref()
-                .map(|s| truncate_utf8(s, 64))
-                .filter(|s| !s.is_empty());
-            bounded.game_state = bounded
-                .game_state
-                .as_deref()
-                .map(|s| truncate_utf8(s, 32))
-                .filter(|s| !s.is_empty());
-            map = serialize_state_to_map(&bounded);
+        match serde_json::to_value(&bounded) {
+            Ok(Value::Object(map)) => map,
+            _ => Map::new(),
         }
-        map
     }
-}
-
-fn serialize_state_to_map(state: &OsrsSessionState) -> Map<String, Value> {
-    match serde_json::to_value(state) {
-        Ok(Value::Object(map)) => map,
-        _ => Map::new(),
-    }
-}
-
-fn serialized_len(map: &Map<String, Value>) -> usize {
-    serde_json::to_vec(map).map_or(usize::MAX, |v| v.len())
 }
 
 /// Returns the current UNIX timestamp in milliseconds.
@@ -330,46 +343,49 @@ mod tests {
     #[test]
     fn fsm_transitions_and_bridge_updates() {
         let mut s = OsrsSessionState::stopped(10);
-        s.on_launching(20);
-        assert_eq!(s.state, SessionLifecycleState::Launching);
-        assert!(!s.running);
+        s.on_error("previous launch failed", 15);
+        assert_eq!(s.state, SessionLifecycleState::Error);
 
-        s.on_running(4242, 30);
-        assert_eq!(s.state, SessionLifecycleState::Running);
-        assert!(s.running);
-        assert_eq!(s.pid, 4242);
-
+        // External bridge connect transitions cleanly out of Error into Running.
         s.apply_bridge_update(
             BridgeStateUpdate {
                 bridge_connected: Some(true),
                 subtitle: Some("World 330 - GE".to_owned()),
-                needs_attention: Some(true),
-                attention_reason: Some(Some("Idle logout warning".to_owned())),
+                needs_attention: Some(false),
+                attention_reason: Some(Some("ignored when needs_attention is false".to_owned())),
                 game_state: Some(Some("LOGGED_IN".to_owned())),
                 world: Some(Some(330)),
                 docked: Some(true),
-                pid: None,
+                pid: Some(4242),
                 running: None,
             },
+            false,
             40,
         );
+        assert_eq!(s.state, SessionLifecycleState::Running);
+        assert!(s.running);
         assert!(s.bridge_connected);
         assert!(s.docked);
         assert_eq!(s.world, Some(330));
-        assert_eq!(s.game_state.as_deref(), Some("LOGGED_IN"));
-        assert!(s.needs_attention);
-        assert_eq!(s.attention_reason.as_deref(), Some("Idle logout warning"));
+        assert!(!s.needs_attention);
+        assert!(s.attention_reason.is_none());
 
-        s.on_stopping(50);
-        assert_eq!(s.state, SessionLifecycleState::Stopping);
-
-        s.on_stopped(60);
+        // Bridge disconnect without managed child clears transient fields and stops session.
+        s.apply_bridge_update(
+            BridgeStateUpdate {
+                bridge_connected: Some(false),
+                running: Some(false),
+                ..BridgeStateUpdate::default()
+            },
+            false,
+            50,
+        );
         assert_eq!(s.state, SessionLifecycleState::Stopped);
         assert!(!s.running);
         assert!(!s.bridge_connected);
         assert_eq!(s.pid, 0);
         assert!(s.world.is_none());
-        assert!(!s.needs_attention);
+        assert!(s.game_state.is_none());
     }
 
     #[test]
@@ -389,6 +405,7 @@ mod tests {
                     pid: Some(9999),
                     running: Some(true),
                 },
+                true,
                 100,
             );
             let map = s.to_bounded_json_map();

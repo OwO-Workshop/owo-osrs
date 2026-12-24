@@ -5,10 +5,10 @@
 //! lifecycle management.
 
 use std::env;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, Metadata, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -132,7 +132,6 @@ impl LauncherConfig {
             .osrsd_bin
             .clone()
             .or_else(|| env::current_exe().ok())?;
-        // Inside `OwO OSRS.app/Contents/MacOS/owo-osrsd`, Resources is `../Resources/`.
         let resources_jar = bin
             .parent()?
             .parent()?
@@ -213,21 +212,45 @@ fn is_world_writable_tmp_prefix(path: &Path) -> bool {
         || path.starts_with("/private/var/tmp/")
 }
 
-fn check_resolved_path_hygiene(
-    original: &Path,
-    is_symlink: bool,
-    canonical: &Path,
-    label: &str,
-) -> Result<(), OsrsError> {
-    if is_symlink && is_world_writable_tmp_prefix(canonical) {
+fn current_euid() -> u32 {
+    // SAFETY: `libc::geteuid` is thread-safe and takes no arguments.
+    unsafe { libc::geteuid() }
+}
+
+fn is_trusted_owner(meta: &Metadata, euid: u32) -> bool {
+    let uid = meta.uid();
+    uid == euid || uid == 0
+}
+
+/// Resolves `path` and verifies path syntax, symlink escape into temp directories across
+/// both leaf and intermediate components, trusted UID ownership, and non-world-writable modes.
+fn resolve_hygienic_path(path: &Path, label: &str) -> Result<(PathBuf, Metadata), OsrsError> {
+    validate_path_syntax(path, label)?;
+    let lmeta = fs::symlink_metadata(path).map_err(|err| {
+        OsrsError::NotFound(format!("{label} '{}' not found: {err}", path.display()))
+    })?;
+    let leaf_is_symlink = lmeta.file_type().is_symlink();
+    let canonical = fs::canonicalize(path).map_err(|err| {
+        OsrsError::NotFound(format!(
+            "{label} '{}' failed to resolve: {err}",
+            path.display()
+        ))
+    })?;
+
+    // Reject both leaf symlinks into /tmp and any intermediate directory symlink that redirects
+    // a non-temp path into /tmp, /private/tmp, or /var/tmp.
+    let escaped_into_tmp = is_world_writable_tmp_prefix(&canonical)
+        && (leaf_is_symlink || !is_world_writable_tmp_prefix(path));
+    if escaped_into_tmp {
         return Err(OsrsError::InvalidParams(format!(
-            "{label} '{}' symlink resolves into world-writable temp directory '{}'",
-            original.display(),
+            "{label} '{}' resolves via symlink into world-writable temp directory '{}'",
+            path.display(),
             canonical.display()
         )));
     }
 
-    let target_meta = fs::metadata(canonical).map_err(|err| {
+    let euid = current_euid();
+    let target_meta = fs::metadata(&canonical).map_err(|err| {
         OsrsError::NotFound(format!(
             "{label} '{}' unavailable: {err}",
             canonical.display()
@@ -237,6 +260,13 @@ fn check_resolved_path_hygiene(
         return Err(OsrsError::PermissionDenied(format!(
             "{label} '{}' is world-writable",
             canonical.display()
+        )));
+    }
+    if !is_trusted_owner(&target_meta, euid) {
+        return Err(OsrsError::PermissionDenied(format!(
+            "{label} '{}' is owned by untrusted uid {}",
+            canonical.display(),
+            target_meta.uid()
         )));
     }
 
@@ -253,9 +283,15 @@ fn check_resolved_path_hygiene(
                 parent.display()
             )));
         }
+        if !is_trusted_owner(&parent_meta, euid) {
+            return Err(OsrsError::PermissionDenied(format!(
+                "{label} parent directory '{}' is owned by untrusted uid {}",
+                parent.display(),
+                parent_meta.uid()
+            )));
+        }
     }
 
-    // Reject any non-sticky world-writable ancestor directory along the canonical path.
     for ancestor in canonical.ancestors().skip(1) {
         if ancestor == Path::new("/") {
             break;
@@ -272,31 +308,13 @@ fn check_resolved_path_hygiene(
         }
     }
 
-    Ok(())
+    Ok((canonical, target_meta))
 }
 
-/// Validates an executable path: syntax, symlink target hygiene, non-world-writable target &
+/// Validates an executable path: syntax, symlink hygiene, owner UID, non-world-writable target &
 /// parent, regular file, and executable bit (`mode & 0o111 != 0`).
 pub fn validate_executable_path(path: &Path, label: &str) -> Result<PathBuf, OsrsError> {
-    validate_path_syntax(path, label)?;
-    let lmeta = fs::symlink_metadata(path).map_err(|err| {
-        OsrsError::NotFound(format!("{label} '{}' not found: {err}", path.display()))
-    })?;
-    let is_symlink = lmeta.file_type().is_symlink();
-    let canonical = fs::canonicalize(path).map_err(|err| {
-        OsrsError::NotFound(format!(
-            "{label} '{}' failed to resolve: {err}",
-            path.display()
-        ))
-    })?;
-    check_resolved_path_hygiene(path, is_symlink, &canonical, label)?;
-
-    let meta = fs::metadata(&canonical).map_err(|err| {
-        OsrsError::NotFound(format!(
-            "{label} '{}' metadata failed: {err}",
-            canonical.display()
-        ))
-    })?;
+    let (canonical, meta) = resolve_hygienic_path(path, label)?;
     if !meta.is_file() {
         return Err(OsrsError::InvalidParams(format!(
             "{label} '{}' is not a regular file",
@@ -312,26 +330,9 @@ pub fn validate_executable_path(path: &Path, label: &str) -> Result<PathBuf, Osr
     Ok(canonical)
 }
 
-/// Validates a directory path: syntax, symlink target hygiene, and directory type.
+/// Validates a directory path: syntax, symlink hygiene, owner UID, and directory type.
 pub fn validate_dir_path(path: &Path, label: &str) -> Result<PathBuf, OsrsError> {
-    validate_path_syntax(path, label)?;
-    let lmeta = fs::symlink_metadata(path).map_err(|err| {
-        OsrsError::NotFound(format!("{label} '{}' not found: {err}", path.display()))
-    })?;
-    let is_symlink = lmeta.file_type().is_symlink();
-    let canonical = fs::canonicalize(path).map_err(|err| {
-        OsrsError::NotFound(format!(
-            "{label} '{}' failed to resolve: {err}",
-            path.display()
-        ))
-    })?;
-    check_resolved_path_hygiene(path, is_symlink, &canonical, label)?;
-    let meta = fs::metadata(&canonical).map_err(|err| {
-        OsrsError::NotFound(format!(
-            "{label} '{}' metadata failed: {err}",
-            canonical.display()
-        ))
-    })?;
+    let (canonical, meta) = resolve_hygienic_path(path, label)?;
     if !meta.is_dir() {
         return Err(OsrsError::InvalidParams(format!(
             "{label} '{}' is not a directory",
@@ -341,9 +342,8 @@ pub fn validate_dir_path(path: &Path, label: &str) -> Result<PathBuf, OsrsError>
     Ok(canonical)
 }
 
-/// Validates a `.jar` file path: syntax, `.jar` suffix, symlink target hygiene, regular file.
+/// Validates a `.jar` file path: syntax, `.jar` suffix, symlink hygiene, owner UID, regular file.
 pub fn validate_jar_path(path: &Path, label: &str) -> Result<PathBuf, OsrsError> {
-    validate_path_syntax(path, label)?;
     let has_jar_ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -354,23 +354,7 @@ pub fn validate_jar_path(path: &Path, label: &str) -> Result<PathBuf, OsrsError>
             path.display()
         )));
     }
-    let lmeta = fs::symlink_metadata(path).map_err(|err| {
-        OsrsError::NotFound(format!("{label} '{}' not found: {err}", path.display()))
-    })?;
-    let is_symlink = lmeta.file_type().is_symlink();
-    let canonical = fs::canonicalize(path).map_err(|err| {
-        OsrsError::NotFound(format!(
-            "{label} '{}' failed to resolve: {err}",
-            path.display()
-        ))
-    })?;
-    check_resolved_path_hygiene(path, is_symlink, &canonical, label)?;
-    let meta = fs::metadata(&canonical).map_err(|err| {
-        OsrsError::NotFound(format!(
-            "{label} '{}' metadata failed: {err}",
-            canonical.display()
-        ))
-    })?;
+    let (canonical, meta) = resolve_hygienic_path(path, label)?;
     if !meta.is_file() {
         return Err(OsrsError::InvalidParams(format!(
             "{label} '{}' is not a regular file",
@@ -380,10 +364,11 @@ pub fn validate_jar_path(path: &Path, label: &str) -> Result<PathBuf, OsrsError>
     Ok(canonical)
 }
 
-/// Enumerates regular `.jar` files in `repo_dir` directly in Rust (zero shell globbing),
-/// sorted lexicographically for deterministic classpaths.
+/// Enumerates regular non-world-writable `.jar` files in `repo_dir` directly in Rust
+/// (zero shell globbing), sorted lexicographically for deterministic classpaths.
 pub fn collect_repository_jars(repo_dir: &Path) -> Result<Vec<PathBuf>, OsrsError> {
     let canonical_dir = validate_dir_path(repo_dir, "osrs.repo_dir")?;
+    let euid = current_euid();
     let mut jars = Vec::new();
     let entries = fs::read_dir(&canonical_dir).map_err(|err| {
         OsrsError::Internal(format!(
@@ -409,9 +394,16 @@ pub fn collect_repository_jars(repo_dir: &Path) -> Result<Vec<PathBuf>, OsrsErro
             .extension()
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("jar"));
-        if is_jar {
-            jars.push(path);
+        if !is_jar {
+            continue;
         }
+        if (lmeta.permissions().mode() & 0o002) != 0 || !is_trusted_owner(&lmeta, euid) {
+            return Err(OsrsError::PermissionDenied(format!(
+                "repository jar '{}' has unsafe permissions or owner",
+                path.display()
+            )));
+        }
+        jars.push(path);
     }
     jars.sort();
     if jars.is_empty() {
@@ -727,7 +719,10 @@ mod tests {
 
     fn make_private_temp_dir(tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
         let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = env::temp_dir().join(format!("owo-osrs-launcher-{tag}-{}-{seq}", std::process::id()));
+        let dir = env::temp_dir().join(format!(
+            "owo-osrs-launcher-{tag}-{}-{seq}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir)?;
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
@@ -735,7 +730,7 @@ mod tests {
     }
 
     #[test]
-    fn path_validator_rejects_traversal_nul_relative_non_exec_and_world_writable_symlinks()
+    fn path_validator_rejects_traversal_nul_relative_non_exec_and_symlink_escapes()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = make_private_temp_dir("validator")?;
 
@@ -762,10 +757,24 @@ mod tests {
         fs::set_permissions(&ww_bin, fs::Permissions::from_mode(0o755))?;
         assert!(validate_executable_path(&ww_bin, "jre").is_err());
 
-        // Symlink resolving into world-writable directory
+        // Leaf symlink resolving into world-writable directory
         let link = dir.join("java-link");
         symlink(&ww_bin, &link)?;
         assert!(validate_executable_path(&link, "jre").is_err());
+
+        // Intermediate directory symlink resolving into `/tmp` must also be rejected!
+        let seq = STAGE_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_escape_dir = PathBuf::from(format!("/tmp/owo-osrs-esc-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_escape_dir);
+        fs::create_dir_all(&tmp_escape_dir)?;
+        fs::set_permissions(&tmp_escape_dir, fs::Permissions::from_mode(0o700))?;
+        let tmp_bin = tmp_escape_dir.join("java");
+        fs::write(&tmp_bin, b"#!/bin/sh\nexit 0\n")?;
+        fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o700))?;
+        let mid_link = dir.join("fake.app");
+        symlink(&tmp_escape_dir, &mid_link)?;
+        assert!(validate_executable_path(&mid_link.join("java"), "jre").is_err());
+        let _ = fs::remove_dir_all(&tmp_escape_dir);
 
         // Valid private executable passes
         let good_bin = dir.join("good-java");
@@ -779,7 +788,7 @@ mod tests {
     }
 
     #[test]
-    fn build_launch_plan_enumerates_jars_and_stages_bridge_jar_atomically()
+    fn build_launch_plan_enumerates_jars_and_stages_bridge_jar_atomically_and_refuses_symlink_dest()
     -> Result<(), Box<dyn std::error::Error>> {
         let dir = make_private_temp_dir("plan")?;
         let bin = dir.join("fake-java");
@@ -831,6 +840,13 @@ mod tests {
         assert_eq!(plan.staged_bridge_jar.as_deref(), Some(staged.as_path()));
         assert_eq!(fs::read(&staged)?, b"PK\x03\x04bridge-jar-bytes");
 
+        // Replacing staged destination with a symlink must be refused fail-closed.
+        let decoy = dir.join("decoy.jar");
+        fs::write(&decoy, b"decoy")?;
+        fs::remove_file(&staged)?;
+        symlink(&decoy, &staged)?;
+        assert!(stage_bridge_plugin_jar(&cfg).is_err());
+
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
@@ -841,7 +857,6 @@ mod tests {
         let dir = make_private_temp_dir("pgid")?;
         let ready_file = dir.join("ready");
         let stubborn = dir.join("stubborn-java");
-        // Ignores SIGTERM and signals readiness so we deterministically exercise SIGTERM -> SIGKILL.
         fs::write(
             &stubborn,
             format!(
@@ -869,7 +884,6 @@ mod tests {
         let mut child = spawn_managed_child(&plan)?;
         assert_eq!(child.pgid, libc::pid_t::try_from(child.pid)?);
 
-        // Wait until the stubborn child has installed `trap '' TERM`.
         for _ in 0..100 {
             if ready_file.is_file() {
                 break;

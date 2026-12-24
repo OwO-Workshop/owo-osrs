@@ -621,7 +621,6 @@ enum FakeBridgeScreenshotMode {
 
 /// Drives the real compiled `owo-osrsd --bridge-stdio` child process as a fake RuneLite plugin.
 struct FakeBridgeClient {
-    stdin: Option<ChildStdin>,
     child: ChildGuard,
     seen_close: Arc<AtomicBool>,
     reader_thread: Option<thread::JoinHandle<()>>,
@@ -788,7 +787,6 @@ impl FakeBridgeClient {
             });
 
             Ok(Self {
-                stdin: None,
                 child: ChildGuard::new("bridge-stdio", child, Some(stderr_path)),
                 seen_close,
                 reader_thread: Some(reader_thread),
@@ -798,7 +796,6 @@ impl FakeBridgeClient {
     }
 
     async fn close(mut self) -> TestResult {
-        drop(self.stdin.take());
         let _ = self.child.stop_gracefully().await;
         if let Some(handle) = self.reader_thread.take() {
             let _ = tokio::task::spawn_blocking(move || handle.join()).await;
@@ -1053,7 +1050,7 @@ async fn tier5_control_parity_cli_mcp_bridge_stdio_capture_and_lifecycle() -> Te
         );
     }
 
-    // 2. Real `owo-osrsd --doctor --json` passes against live hermetic owod.
+    // 2. Real `owo-osrsd --doctor --json` passes against live hermetic owod (isolated HOME).
     let mut doc_cmd = Command::new(env!("CARGO_BIN_EXE_owo-osrsd"));
     doc_cmd
         .args([
@@ -1062,6 +1059,7 @@ async fn tier5_control_parity_cli_mcp_bridge_stdio_capture_and_lifecycle() -> Te
             "${OWO_HOME}/global/run/owod.sock",
             "--json",
         ])
+        .env("HOME", owo_home.root())
         .env("OWO_HOME", owo_home.root())
         .env_remove("OWO_CTL_SOCK");
     let doc_out = run_command_with_timeout(doc_cmd, &owo_home, "osrsd-doctor", CLI_CMD_TIMEOUT).await?;
@@ -1370,6 +1368,7 @@ async fn tier5_offline_fail_closed_and_duplicate_conflict_clean_exit() -> TestRe
         .args(["--doctor", "--socket"])
         .arg(offline_home.sock())
         .arg("--json")
+        .env("HOME", offline_home.root())
         .env("OWO_HOME", offline_home.root())
         .env_remove("OWO_CTL_SOCK");
     let doc_out = run_command_with_timeout(doc_cmd, &offline_home, "doctor-offline", CLI_CMD_TIMEOUT).await?;
@@ -1421,5 +1420,126 @@ async fn tier5_offline_fail_closed_and_duplicate_conflict_clean_exit() -> TestRe
     let _ = tx1.send(true);
     d1.await??;
     let _ = owod.stop_gracefully().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn tier3_bridge_stdio_exits_on_owod_disconnect_with_open_stdin_and_live_config_reload()
+-> TestResult {
+    let Some(bins) = require_owod_and_owo_bins()? else {
+        return Ok(());
+    };
+    let owo_home = TempOwoHome::new("cfgrel")?;
+    let owod = spawn_real_owod(&bins, &owo_home).await?;
+
+    // Start owo-osrsd without a jre_path override; then push one live via `owo config set`.
+    let svc = Arc::new(OsrsService::new(LauncherConfig {
+        runelite_home: Some(owo_home.runelite_home.clone()),
+        repo_dir: Some(owo_home.repo_dir.clone()),
+        owo_home: Some(owo_home.root().to_path_buf()),
+        socket_path: Some(owo_home.sock().to_path_buf()),
+        close_grace: Duration::from_secs(2),
+        sigterm_grace: Duration::from_millis(200),
+        ..LauncherConfig::default()
+    }));
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let daemon_sock = owo_home.sock().to_path_buf();
+    let daemon_svc = Arc::clone(&svc);
+    let daemon_task = tokio::spawn(async move {
+        connect_and_run_with_shutdown(
+            &daemon_sock,
+            daemon_svc,
+            ReconnectConfig::default(),
+            shutdown_rx,
+        )
+        .await
+    });
+    let _ = wait_for_osrs_service_online(&bins, &owo_home).await?;
+
+    let marker = owo_home.logs_dir.join("override-jre.marker");
+    let stop_flag = owo_home.logs_dir.join("graceful-stop");
+    let custom_jre = owo_home.write_executable(
+        "override-java",
+        &format!(
+            "#!/bin/sh\nprintf ok > \"{}\"\nwhile [ ! -f \"{}\" ]; do sleep 0.05; done\nexit 0\n",
+            marker.display(),
+            stop_flag.display()
+        ),
+    )?;
+
+    let cfg_arg = format!("osrs.jre_path={}", custom_jre.display());
+    let cfg_out = run_owo_cli(&bins, &owo_home, &["config", "set", &cfg_arg]).await?;
+    assert!(
+        cfg_out.status.success(),
+        "config set osrs.jre_path failed: stderr={}",
+        String::from_utf8_lossy(&cfg_out.stderr)
+    );
+    // Allow `config.changed` -> `config.get` live reload to complete.
+    sleep(Duration::from_millis(150)).await;
+
+    let launch_res = run_owo_cli_json(&bins, &owo_home, &["osrs", "launch"]).await?;
+    assert_eq!(launch_res["launched"], json!(true));
+    for _ in 0..80 {
+        if marker.is_file() {
+            break;
+        }
+        sleep(Duration::from_millis(25)).await;
+    }
+    assert!(marker.is_file(), "live config.changed jre_path override was not used");
+
+    // Simulate RuneLite exiting cleanly on `osrs.cmd.close` (GracefulEvent escalation).
+    let stop_flag_clone = stop_flag.clone();
+    tokio::spawn(async move {
+        sleep(Duration::from_millis(80)).await;
+        let _ = fs::write(&stop_flag_clone, b"stop");
+    });
+    let close_res = run_owo_cli_json(&bins, &owo_home, &["osrs", "close"]).await?;
+    assert_eq!(close_res["closed"], json!(true));
+    assert_eq!(close_res["escalation"], json!("graceful_event"));
+
+    // Now verify `--bridge-stdio` exits promptly on `owod` disconnect even when parent keeps stdin open!
+    let mut bridge_child = Command::new(env!("CARGO_BIN_EXE_owo-osrsd"))
+        .args(["--bridge-stdio", "--socket"])
+        .arg(owo_home.sock())
+        .env("OWO_HOME", owo_home.root())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let _held_stdin = bridge_child
+        .stdin
+        .take()
+        .ok_or("missing bridge-stdio stdin")?;
+    // Give `--bridge-stdio` a moment to connect and enter its relay loop.
+    sleep(Duration::from_millis(120)).await;
+
+    let _ = shutdown_tx.send(true);
+    daemon_task.await??;
+    let _ = owod.stop_gracefully().await;
+
+    // With `_held_stdin` still open, `--bridge-stdio` MUST exit within 2s (no Tokio stdin deadlock).
+    let exit_status = tokio::task::spawn_blocking(move || -> io::Result<ExitStatus> {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            if let Some(st) = bridge_child.try_wait()? {
+                return Ok(st);
+            }
+            if Instant::now() >= deadline {
+                let _ = bridge_child.kill();
+                let _ = bridge_child.wait();
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "bridge-stdio hung after owod disconnect with stdin open",
+                ));
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    })
+    .await??;
+    assert!(
+        exit_status.success(),
+        "bridge-stdio should exit 0 on clean owod EOF, got {exit_status}"
+    );
     Ok(())
 }

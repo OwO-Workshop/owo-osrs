@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 
 //! Zero-TCC screenshot path allocation (`0600` under `${OWO_HOME}/global/captures/`),
-//! strict PNG validation (magic, `IHDR` `1..=4096`, `IEND`, `<= 16 MiB`), SHA-256 hashing,
-//! and `owo_ctl::CaptureResult` assembly.
+//! strict PNG validation (magic, `IHDR` `1..=4096`, `IDAT`, `IEND`, chunk CRC-32, `<= 16 MiB`),
+//! SHA-256 hashing, and `owo_ctl::CaptureResult` assembly.
 
+use std::ffi::CString;
 use std::fs::{self, OpenOptions, Permissions};
 use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,7 +37,45 @@ pub struct ValidatedPng {
     pub width: u32,
     pub height: u32,
     pub sha256: String,
-    pub bytes_len: usize,
+}
+
+/// Allocated capture path along with whether `owo-osrsd` auto-created it (safe to unlink on error).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllocatedCapturePath {
+    pub path: PathBuf,
+    pub auto_allocated: bool,
+}
+
+fn fchmod_dir_0700(dir: &Path) -> Result<(), OsrsError> {
+    let cpath = CString::new(dir.as_os_str().as_bytes()).map_err(|_| {
+        OsrsError::InvalidParams(format!("path '{}' contains NUL byte", dir.display()))
+    })?;
+    // SAFETY: `open` with `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` safely opens a
+    // non-symlink directory FD without following symlinks.
+    let raw_fd = unsafe {
+        libc::open(
+            cpath.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if raw_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(OsrsError::PermissionDenied(format!(
+            "capture directory '{}' failed O_NOFOLLOW open: {err}",
+            dir.display()
+        )));
+    }
+    // SAFETY: `raw_fd` is a fresh open directory descriptor owned exclusively here.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw_fd) };
+    // SAFETY: `fchmod` operates on the verified open directory FD (zero path TOCTOU).
+    if unsafe { libc::fchmod(fd.as_raw_fd(), 0o700) } != 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(OsrsError::Internal(format!(
+            "failed enforcing 0700 on '{}': {err}",
+            dir.display()
+        )));
+    }
+    Ok(())
 }
 
 /// Ensures `${OWO_HOME}/global/captures` exists with `0700` permissions and zero symlinks.
@@ -51,6 +92,12 @@ pub fn ensure_captures_dir(owo_home: &Path) -> Result<PathBuf, OsrsError> {
                     dir.display()
                 )));
             }
+            if (meta.permissions().mode() & 0o002) != 0 {
+                return Err(OsrsError::PermissionDenied(format!(
+                    "capture directory '{}' is world-writable",
+                    dir.display()
+                )));
+            }
         } else {
             fs::create_dir_all(dir).map_err(|err| {
                 OsrsError::Internal(format!(
@@ -58,101 +105,102 @@ pub fn ensure_captures_dir(owo_home: &Path) -> Result<PathBuf, OsrsError> {
                     dir.display()
                 ))
             })?;
-            fs::set_permissions(dir, Permissions::from_mode(0o700)).map_err(|err| {
-                OsrsError::Internal(format!(
-                    "failed setting 0700 on '{}': {err}",
-                    dir.display()
-                ))
-            })?;
+            fchmod_dir_0700(dir)?;
         }
     }
 
-    fs::set_permissions(&captures_dir, Permissions::from_mode(0o700)).map_err(|err| {
-        OsrsError::Internal(format!(
-            "failed enforcing 0700 on '{}': {err}",
-            captures_dir.display()
-        ))
-    })?;
+    fchmod_dir_0700(&captures_dir)?;
     Ok(captures_dir)
 }
 
-/// Validates an optional caller-supplied `out_path` or allocates a unique atomic `0600` PNG
-/// path inside `${OWO_HOME}/global/captures/osrs-<ts>-<seq>.png`.
+/// Validates a caller-supplied `out_path` without modifying or truncating any existing file.
+pub fn validate_requested_out_path(raw: &str) -> Result<PathBuf, OsrsError> {
+    owo_ctl::validate_artifact_path(raw)
+        .map_err(|err| OsrsError::InvalidParams(format!("invalid out_path: {err}")))?;
+    let target = PathBuf::from(raw);
+    validate_path_syntax(&target, "out_path")?;
+    let is_png = target
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if !is_png {
+        return Err(OsrsError::InvalidParams(format!(
+            "out_path '{}' must end with .png",
+            target.display()
+        )));
+    }
+
+    let parent = target.parent().ok_or_else(|| {
+        OsrsError::InvalidParams(format!(
+            "out_path '{}' must have a parent directory",
+            target.display()
+        ))
+    })?;
+    let parent_lmeta = fs::symlink_metadata(parent).map_err(|err| {
+        OsrsError::InvalidParams(format!(
+            "out_path parent '{}' unavailable: {err}",
+            parent.display()
+        ))
+    })?;
+    if parent_lmeta.file_type().is_symlink() || !parent_lmeta.is_dir() {
+        return Err(OsrsError::PermissionDenied(format!(
+            "out_path parent '{}' must be a non-symlink directory",
+            parent.display()
+        )));
+    }
+    if (parent_lmeta.permissions().mode() & 0o002) != 0 {
+        return Err(OsrsError::PermissionDenied(format!(
+            "out_path parent '{}' is world-writable",
+            parent.display()
+        )));
+    }
+
+    if let Ok(existing) = fs::symlink_metadata(&target)
+        && (existing.file_type().is_symlink() || !existing.is_file())
+    {
+        return Err(OsrsError::PermissionDenied(format!(
+            "out_path '{}' refuses symlink or non-regular target",
+            target.display()
+        )));
+    }
+
+    Ok(target)
+}
+
+/// Validates an optional caller-supplied `out_path` (preserving any pre-existing file until the
+/// bridge writes it) or allocates a unique atomic `0600` PNG inside `${OWO_HOME}/global/captures/`.
 pub fn allocate_capture_path(
     owo_home: &Path,
     requested_out_path: Option<&str>,
-) -> Result<PathBuf, OsrsError> {
+) -> Result<AllocatedCapturePath, OsrsError> {
     if let Some(raw) = requested_out_path {
-        owo_ctl::validate_artifact_path(raw)
-            .map_err(|err| OsrsError::InvalidParams(format!("invalid out_path: {err}")))?;
-        let target = PathBuf::from(raw);
-        validate_path_syntax(&target, "out_path")?;
-        let is_png = target
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("png"));
-        if !is_png {
-            return Err(OsrsError::InvalidParams(format!(
-                "out_path '{}' must end with .png",
-                target.display()
-            )));
+        let target = validate_requested_out_path(raw)?;
+        let existed = fs::symlink_metadata(&target).is_ok();
+        if !existed {
+            let file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(&target)
+                .map_err(|err| {
+                    OsrsError::PermissionDenied(format!(
+                        "failed creating out_path '{}': {err}",
+                        target.display()
+                    ))
+                })?;
+            file.set_permissions(Permissions::from_mode(0o600))
+                .map_err(|err| {
+                    OsrsError::Internal(format!(
+                        "failed setting 0600 on '{}': {err}",
+                        target.display()
+                    ))
+                })?;
         }
-
-        let parent = target.parent().ok_or_else(|| {
-            OsrsError::InvalidParams(format!(
-                "out_path '{}' must have a parent directory",
-                target.display()
-            ))
-        })?;
-        let parent_lmeta = fs::symlink_metadata(parent).map_err(|err| {
-            OsrsError::InvalidParams(format!(
-                "out_path parent '{}' unavailable: {err}",
-                parent.display()
-            ))
-        })?;
-        if parent_lmeta.file_type().is_symlink() || !parent_lmeta.is_dir() {
-            return Err(OsrsError::PermissionDenied(format!(
-                "out_path parent '{}' must be a non-symlink directory",
-                parent.display()
-            )));
-        }
-        if (parent_lmeta.permissions().mode() & 0o002) != 0 {
-            return Err(OsrsError::PermissionDenied(format!(
-                "out_path parent '{}' is world-writable",
-                parent.display()
-            )));
-        }
-
-        if let Ok(existing) = fs::symlink_metadata(&target)
-            && (existing.file_type().is_symlink() || !existing.is_file())
-        {
-            return Err(OsrsError::PermissionDenied(format!(
-                "out_path '{}' refuses symlink or non-regular target",
-                target.display()
-            )));
-        }
-
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&target)
-            .map_err(|err| {
-                OsrsError::PermissionDenied(format!(
-                    "failed opening out_path '{}': {err}",
-                    target.display()
-                ))
-            })?;
-        file.set_permissions(Permissions::from_mode(0o600))
-            .map_err(|err| {
-                OsrsError::Internal(format!(
-                    "failed setting 0600 on '{}': {err}",
-                    target.display()
-                ))
-            })?;
-        return Ok(target);
+        return Ok(AllocatedCapturePath {
+            path: target,
+            auto_allocated: !existed,
+        });
     }
 
     let captures_dir = ensure_captures_dir(owo_home)?;
@@ -176,7 +224,10 @@ pub fn allocate_capture_path(
                             candidate.display()
                         ))
                     })?;
-                return Ok(candidate);
+                return Ok(AllocatedCapturePath {
+                    path: candidate,
+                    auto_allocated: true,
+                });
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(err) => {
@@ -195,8 +246,9 @@ pub fn allocate_capture_path(
 /// Validates PNG bytes strictly:
 /// - `<= 16 MiB`
 /// - PNG magic `\x89PNG\r\n\x1a\n`
-/// - First chunk is `IHDR` (length 13) with `width` and `height` in `1..=4096`
-/// - Well-formed chunk framing ending with zero-length `IEND`
+/// - First chunk is unique 13-byte `IHDR` with `width` and `height` in `1..=4096`
+/// - Every chunk CRC-32 matches `owo_ctl::crc32`
+/// - At least one `IDAT` chunk present, ending with zero-length `IEND` and zero trailing bytes
 /// - Computes lowercase hex SHA-256 digest
 pub fn validate_png_bytes(bytes: &[u8]) -> Result<ValidatedPng, OsrsError> {
     if bytes.len() > MAX_PNG_BYTES {
@@ -219,6 +271,7 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<ValidatedPng, OsrsError> {
 
     let mut offset = PNG_MAGIC.len();
     let mut ihdr_dims: Option<(u32, u32)> = None;
+    let mut saw_idat = false;
     let mut saw_iend = false;
 
     while offset < bytes.len() {
@@ -259,6 +312,19 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<ValidatedPng, OsrsError> {
             ));
         }
 
+        let expected_crc = u32::from_be_bytes([
+            bytes[data_end],
+            bytes[data_end + 1],
+            bytes[data_end + 2],
+            bytes[data_end + 3],
+        ]);
+        let computed_crc = owo_ctl::crc32(&bytes[offset + 4..data_end]);
+        if computed_crc != expected_crc {
+            return Err(OsrsError::InvalidParams(
+                "PNG chunk CRC-32 mismatch".to_owned(),
+            ));
+        }
+
         let data = &bytes[header_end..data_end];
         if ihdr_dims.is_none() {
             if chunk_type != b"IHDR" || chunk_len != 13 {
@@ -274,6 +340,12 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<ValidatedPng, OsrsError> {
                 )));
             }
             ihdr_dims = Some((width, height));
+        } else if chunk_type == b"IHDR" {
+            return Err(OsrsError::InvalidParams(
+                "duplicate PNG IHDR chunk".to_owned(),
+            ));
+        } else if chunk_type == b"IDAT" {
+            saw_idat = true;
         } else if chunk_type == b"IEND" {
             if chunk_len != 0 {
                 return Err(OsrsError::InvalidParams(
@@ -293,6 +365,11 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<ValidatedPng, OsrsError> {
             "PNG missing IHDR chunk".to_owned(),
         ));
     };
+    if !saw_idat {
+        return Err(OsrsError::InvalidParams(
+            "PNG missing IDAT image data chunk".to_owned(),
+        ));
+    }
     if !saw_iend {
         return Err(OsrsError::InvalidParams(
             "PNG missing IEND terminator chunk".to_owned(),
@@ -308,22 +385,37 @@ pub fn validate_png_bytes(bytes: &[u8]) -> Result<ValidatedPng, OsrsError> {
         width,
         height,
         sha256: owo_ctl::sha256_hex(bytes),
-        bytes_len: bytes.len(),
     })
 }
 
-/// Reads and validates a screenshot PNG file via `O_NOFOLLOW` with strict `<= 16 MiB` enforcement.
+/// Reads and validates a screenshot PNG file via `O_NOFOLLOW | O_NONBLOCK`, verifying via
+/// `fstat` that it is a regular file `<= 16 MiB` and enforcing `0600` on the opened FD.
 pub fn validate_png_file(path: &Path) -> Result<ValidatedPng, OsrsError> {
     validate_path_syntax(path, "capture png_path")?;
-    let meta = fs::symlink_metadata(path).map_err(|err| {
-        OsrsError::NotFound(format!(
-            "capture PNG '{}' not found: {err}",
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|err| {
+            if err.kind() == std::io::ErrorKind::NotFound {
+                OsrsError::NotFound(format!("capture PNG '{}' not found: {err}", path.display()))
+            } else {
+                OsrsError::PermissionDenied(format!(
+                    "failed opening capture PNG '{}': {err}",
+                    path.display()
+                ))
+            }
+        })?;
+
+    let meta = file.metadata().map_err(|err| {
+        OsrsError::Internal(format!(
+            "failed fstat on capture PNG '{}': {err}",
             path.display()
         ))
     })?;
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if !meta.is_file() {
         return Err(OsrsError::PermissionDenied(format!(
-            "capture PNG '{}' must be a regular non-symlink file",
+            "capture PNG '{}' is not a regular file",
             path.display()
         )));
     }
@@ -336,16 +428,10 @@ pub fn validate_png_file(path: &Path) -> Result<ValidatedPng, OsrsError> {
         )));
     }
 
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path)
-        .map_err(|err| {
-            OsrsError::PermissionDenied(format!(
-                "failed opening capture PNG '{}': {err}",
-                path.display()
-            ))
-        })?;
+    // Re-enforce 0600 on the opened inode in case the bridge replaced the file via temp+rename.
+    if (meta.permissions().mode() & 0o777) != 0o600 {
+        let _ = file.set_permissions(Permissions::from_mode(0o600));
+    }
 
     let mut bytes = Vec::new();
     let cap = u64::try_from(MAX_PNG_BYTES + 1).unwrap_or(u64::MAX);
@@ -409,9 +495,13 @@ pub(crate) fn synthetic_png(width: u32, height: u32) -> Vec<u8> {
     let mut ihdr = Vec::with_capacity(13);
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
     push_chunk(&mut out, b"IHDR", &ihdr);
-    push_chunk(&mut out, b"IDAT", &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01]);
+    push_chunk(
+        &mut out,
+        b"IDAT",
+        &[0x78, 0x9c, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+    );
     push_chunk(&mut out, b"IEND", &[]);
     out
 }
@@ -422,7 +512,7 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
-    fn png_validator_accepts_valid_and_rejects_corrupt_dimensions_missing_iend_and_oversized()
+    fn png_validator_checks_magic_crc_ihdr_idat_iend_and_size_cap()
     -> Result<(), Box<dyn std::error::Error>> {
         let valid = synthetic_png(765, 503);
         let parsed = validate_png_bytes(&valid)?;
@@ -434,6 +524,12 @@ mod tests {
         let mut bad_magic = valid.clone();
         bad_magic[0] = 0x00;
         assert!(validate_png_bytes(&bad_magic).is_err());
+
+        // Bad CRC-32
+        let mut bad_crc = valid.clone();
+        let last = bad_crc.len() - 1;
+        bad_crc[last] ^= 0xff;
+        assert!(validate_png_bytes(&bad_crc).is_err());
 
         // Zero width / oversized width (> 4096)
         assert!(validate_png_bytes(&synthetic_png(0, 100)).is_err());
@@ -459,7 +555,7 @@ mod tests {
     }
 
     #[test]
-    fn allocate_capture_path_enforces_0600_and_rejects_traversal_and_symlinks()
+    fn allocate_capture_path_preserves_existing_file_and_enforces_0600()
     -> Result<(), Box<dyn std::error::Error>> {
         let seq = CAPTURE_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = std::env::temp_dir().join(format!(
@@ -471,9 +567,19 @@ mod tests {
         fs::set_permissions(&root, Permissions::from_mode(0o700))?;
 
         let allocated = allocate_capture_path(&root, None)?;
-        let meta = fs::symlink_metadata(&allocated)?;
+        assert!(allocated.auto_allocated);
+        let meta = fs::symlink_metadata(&allocated.path)?;
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
-        assert!(allocated.starts_with(root.join("global/captures")));
+        assert!(allocated.path.starts_with(root.join("global/captures")));
+
+        // Existing user PNG is NOT truncated upfront and marked auto_allocated = false.
+        let existing_png = root.join("existing.png");
+        let original_bytes = synthetic_png(32, 32);
+        fs::write(&existing_png, &original_bytes)?;
+        let req_alloc =
+            allocate_capture_path(&root, Some(&existing_png.to_string_lossy()))?;
+        assert!(!req_alloc.auto_allocated);
+        assert_eq!(fs::read(&existing_png)?, original_bytes);
 
         // Traversal rejected
         let trav = format!("{}/../escape.png", root.display());
@@ -486,10 +592,8 @@ mod tests {
         );
 
         // Target symlink rejected
-        let real_target = root.join("real.png");
-        fs::write(&real_target, b"")?;
         let sym_target = root.join("sym.png");
-        symlink(&real_target, &sym_target)?;
+        symlink(&existing_png, &sym_target)?;
         assert!(
             allocate_capture_path(&root, Some(&sym_target.to_string_lossy())).is_err()
         );

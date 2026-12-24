@@ -348,13 +348,17 @@ fn main() -> ExitCode {
     };
 
     if bridge_stdio {
-        return match rt.block_on(run_bridge_stdio(&socket_path)) {
+        let code = match rt.block_on(run_bridge_stdio(&socket_path)) {
             Ok(()) => ExitCode::SUCCESS,
             Err(err) => {
                 eprintln!("owo-osrsd --bridge-stdio: {err}");
                 ExitCode::from(1)
             }
         };
+        // `tokio::io::stdin()` uses an uncancellable blocking read thread; do not let
+        // `Runtime::drop` block forever after `owod.sock` closes while parent stdin stays open.
+        rt.shutdown_background();
+        return code;
     }
 
     let service = Arc::new(OsrsService::new(LauncherConfig {

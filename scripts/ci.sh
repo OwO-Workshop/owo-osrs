@@ -6,7 +6,7 @@ cd "$ROOT_DIR"
 
 # Hermetic local CI isolation: prevent host env leaks, LaunchAgents/app launches,
 # and /Applications/OwO *.app bundle contamination on developer Macs.
-unset OWO_HOME OWO_CTL_SOCK OWO_PREFIX OWO_DEV_CERT OWO_CODESIGN_IDENTITY OWO_TEAM_ID HOMEBREW_PREFIX OWO_TEST_BIN_DIR
+unset OWO_HOME OWO_CTL_SOCK OWO_PREFIX OWO_DEV_CERT OWO_CODESIGN_IDENTITY OWO_TEAM_ID HOMEBREW_PREFIX OWO_TEST_BIN_DIR OWOD_BIN OWO_BIN OWO_REQUIRE_OWOD_CONFORMANCE
 export OWO_LAUNCHCTL=forbid
 export OWO_APP_LAUNCH=forbid
 export OWO_APP_BUNDLE_DIRS=""
