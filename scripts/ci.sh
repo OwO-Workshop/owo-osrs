@@ -11,16 +11,23 @@ export OWO_LAUNCHCTL=forbid
 export OWO_APP_LAUNCH=forbid
 export OWO_APP_BUNDLE_DIRS=""
 
-echo "==> [1/5] cargo test --locked"
+echo "==> [1/6] cargo test --locked"
 cargo test --locked
 
-echo "==> [2/5] cargo clippy --locked --all-targets -- -D warnings"
+echo "==> [2/6] cargo clippy --locked --all-targets -- -D warnings"
 cargo clippy --locked --all-targets -- -D warnings
 
-echo "==> [3/5] OwO OSRS.app packaging & manifest check"
-bash scripts/package-app.sh --check --no-sign
+echo "==> [3/6] RuneLite plugin Java 11 tests & JAR build"
+(
+  cd "$ROOT_DIR/runelite-plugin"
+  ./gradlew --no-daemon test jar
+)
+BRIDGE_JAR="$ROOT_DIR/runelite-plugin/build/libs/owo-osrs-bridge.jar"
 
-echo "==> [4/5] Zone B1 zero-network & zero-shell boundary check"
+echo "==> [4/6] OwO OSRS.app packaging, manifest & Java 11 JAR hygiene check"
+bash scripts/package-app.sh --check --no-sign --plugin-jar "$BRIDGE_JAR"
+
+echo "==> [5/6] Zone B1 zero-network & zero-shell boundary check"
 PKG_TREE="$(cargo tree --locked --prefix none)"
 if printf '%s\n' "$PKG_TREE" | grep -Eq '^(reqwest|hyper|ureq|surf|isahc|awc)\b'; then
   echo "ERROR: owo-osrsd MUST NOT depend on HTTP/network crates (reqwest/hyper/ureq/surf/isahc/awc)" >&2
@@ -34,8 +41,12 @@ if grep -rnE '\bCommand::new\("(/bin/)?(sh|bash|zsh)"\)' src/; then
   echo "ERROR: owo-osrsd MUST NOT invoke shells via Command::new in src/" >&2
   exit 1
 fi
+if grep -rnE '\b(java\.net\.(Socket|ServerSocket|DatagramSocket|HttpURLConnection|URLConnection|URL)|java\.nio\.channels\.(SocketChannel|ServerSocketChannel)|java\.net\.http\.HttpClient|Runtime\.getRuntime\(\)\.exec)\b' runelite-plugin/src/main/; then
+  echo "ERROR: runelite-plugin MUST NOT open network sockets/HTTP or invoke Runtime.exec" >&2
+  exit 1
+fi
 
-echo "==> [5/5] ADR-0002 check: zero personal/machine paths in tracked files"
+echo "==> [6/6] ADR-0002 check: zero personal/machine paths in tracked files"
 FORBIDDEN_REGEX="(/""Users/|/""Volumes/|/""opt/homebrew)"
 TRACKED_FILES="$(git ls-files -- ':!*.ttf' ':!*.png' ':!*.icns' ':!*.jar')"
 if [ -n "$TRACKED_FILES" ]; then

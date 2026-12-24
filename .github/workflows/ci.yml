@@ -28,5 +28,15 @@ jobs:
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
 
+      - name: Setup Java 17 (compiles Java 11 bytecode via --release 11)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+          cache-dependency-path: |
+            runelite-plugin/build.gradle
+            runelite-plugin/gradle/wrapper/gradle-wrapper.properties
+
       - name: Run scripts/ci.sh
         run: bash scripts/ci.sh

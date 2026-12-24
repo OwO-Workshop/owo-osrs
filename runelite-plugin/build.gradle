@@ -1,0 +1,57 @@
+plugins {
+    id 'java'
+}
+
+group = 'dev.owo.osrs'
+version = '2.0.0'
+
+java {
+    sourceCompatibility = JavaVersion.VERSION_11
+    targetCompatibility = JavaVersion.VERSION_11
+}
+
+repositories {
+    mavenCentral()
+    maven {
+        url = uri('https://repo.runelite.net')
+    }
+}
+
+dependencies {
+    compileOnly 'net.runelite:client:1.13.9'
+    compileOnly 'com.google.code.gson:gson:2.8.5'
+    compileOnly 'org.slf4j:slf4j-api:1.7.25'
+
+    testImplementation 'net.runelite:client:1.13.9'
+    testImplementation 'com.google.code.gson:gson:2.8.5'
+    testImplementation 'org.slf4j:slf4j-api:1.7.25'
+    testImplementation 'org.junit.jupiter:junit-jupiter:5.10.3'
+    testRuntimeOnly 'org.junit.platform:junit-platform-launcher'
+}
+
+tasks.withType(JavaCompile).configureEach {
+    options.encoding = 'UTF-8'
+    options.release.set(11)
+    options.debugOptions.debugLevel = 'source,lines'
+    options.compilerArgs.addAll(['-Xlint:deprecation', '-Xlint:unchecked'])
+}
+
+tasks.named('jar') {
+    archiveFileName.set('owo-osrs-bridge.jar')
+    manifest {
+        attributes(
+            'Implementation-Title': 'owo-osrs-bridge',
+            'Implementation-Version': project.version,
+            'Implementation-Vendor': 'OwO-Workshop'
+        )
+    }
+}
+
+tasks.named('test') {
+    useJUnitPlatform()
+    systemProperty 'java.awt.headless', 'true'
+    testLogging {
+        events 'passed', 'skipped', 'failed'
+        exceptionFormat 'full'
+    }
+}

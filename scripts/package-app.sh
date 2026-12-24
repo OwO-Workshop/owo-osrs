@@ -167,6 +167,13 @@ else
   fi
 fi
 
+if [ -z "$PLUGIN_JAR_PATH" ]; then
+  DEFAULT_PLUGIN_JAR="$ROOT_DIR/runelite-plugin/build/libs/owo-osrs-bridge.jar"
+  if [ -f "$DEFAULT_PLUGIN_JAR" ] && [ ! -L "$DEFAULT_PLUGIN_JAR" ]; then
+    PLUGIN_JAR_PATH="$DEFAULT_PLUGIN_JAR"
+  fi
+fi
+
 if [ -n "$EXPLICIT_TEAM_ID" ]; then
   EXPLICIT_TEAM_ID="$(printf '%s' "$EXPLICIT_TEAM_ID" | tr '[:lower:]' '[:upper:]')"
   if [[ ! "$EXPLICIT_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
@@ -321,8 +328,42 @@ dest_manifest = resources_dir / "owo-component.json"
 dest_manifest.write_text(json.dumps(bundle_manifest, indent=2) + "\n", encoding="utf-8")
 
 if src_plugin_jar is not None:
+    import struct
+    import zipfile
+
     dest_jar = resources_dir / "owo-osrs-bridge.jar"
     shutil.copyfile(src_plugin_jar, dest_jar)
+    jar_size = dest_jar.stat().st_size
+    if jar_size == 0 or jar_size >= 51200:
+        raise SystemExit(
+            f"bundled owo-osrs-bridge.jar size {jar_size} bytes outside expected 1..51199 byte range"
+        )
+    try:
+        zf = zipfile.ZipFile(dest_jar, "r")
+    except zipfile.BadZipFile as exc:
+        raise SystemExit(f"bundled owo-osrs-bridge.jar is not a valid ZIP/JAR: {exc}") from exc
+    with zf:
+        names = zf.namelist()
+        if "dev/owo/osrs/OwoOsrsBridgePlugin.class" not in names:
+            raise SystemExit("bundled owo-osrs-bridge.jar missing OwoOsrsBridgePlugin.class")
+        class_count = 0
+        for entry in names:
+            if entry.startswith(("net/runelite/", "com/google/gson/", "org/slf4j/")):
+                raise SystemExit(
+                    f"bundled owo-osrs-bridge.jar must not shade RuneLite/Gson/SLF4J class: {entry}"
+                )
+            if entry.endswith(".class"):
+                class_count += 1
+                data = zf.read(entry)
+                if len(data) < 8 or data[:4] != b"\xca\xfe\xba\xbe":
+                    raise SystemExit(f"invalid class file magic in {entry}")
+                _minor, major = struct.unpack(">HH", data[4:8])
+                if major != 55:
+                    raise SystemExit(
+                        f"{entry} compiled with classfile major version {major}, expected 55 (Java 11)"
+                    )
+        if class_count == 0:
+            raise SystemExit("bundled owo-osrs-bridge.jar contains no compiled classes")
 
 if sys.platform == "darwin" and shutil.which("plutil"):
     subprocess.run(["plutil", "-lint", str(plist_path)], check=True, stdout=subprocess.DEVNULL)
@@ -729,4 +770,8 @@ PY
   fi
 fi
 
-echo "ok: packaged $APP_DIR (id=$CANONICAL_BUNDLE_ID, signed=$SIGNED, mode=$MODE)"
+PLUGIN_BUNDLED="no"
+if [ -n "$PLUGIN_JAR_PATH" ]; then
+  PLUGIN_BUNDLED="yes"
+fi
+echo "ok: packaged $APP_DIR (id=$CANONICAL_BUNDLE_ID, signed=$SIGNED, plugin_jar=$PLUGIN_BUNDLED, mode=$MODE)"
