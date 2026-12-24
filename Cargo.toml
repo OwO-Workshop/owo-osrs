@@ -1,0 +1,37 @@
+[package]
+name = "owo-osrsd"
+version = "2.0.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/OwO-Workshop/owo-osrs"
+authors = ["constdecimalserrno"]
+description = "Old School RuneScape (RuneLite) control daemon and signed stdio bridge helper for The OwO Line v2"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+dbg_macro = "deny"
+
+[dependencies]
+libc = "0.2"
+owo-ctl = { git = "https://github.com/OwO-Workshop/owo-core", rev = "12adb5c423eacd02afd05647f2b2856030a7bf73" }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1", default-features = false, features = ["fs", "io-std", "io-util", "net", "process", "rt", "sync", "time"] }
+
+[dev-dependencies]
+tokio = { version = "1", default-features = false, features = ["macros", "rt-multi-thread"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"
