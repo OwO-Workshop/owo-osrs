@@ -1,0 +1,56 @@
+{
+  "schema_version": 2,
+  "service_id": "osrs",
+  "version": "2.0.0",
+  "name": "OwO OSRS",
+  "display_name": "Old School RuneScape (OSRS)",
+  "description": "Local Old School RuneScape (RuneLite) launcher, process-group lifecycle manager, zero-TCC screenshot capture, and signed stdio bridge relay over owod.",
+  "transport": "owod",
+  "bundle_name": "OwO OSRS.app",
+  "executable_rel": "Contents/MacOS/owo-osrsd",
+  "launch": {
+    "bundle_name": "OwO OSRS.app",
+    "executable_rel": "Contents/MacOS/owo-osrsd",
+    "bin_rel": "Contents/MacOS/owo-osrsd",
+    "label": "dev.owo.osrsd",
+    "associated_bundle_identifiers": [
+      "dev.owo.osrsd"
+    ],
+    "args": [
+      "--socket",
+      "${OWO_HOME}/global/run/owod.sock"
+    ],
+    "keep_alive": {
+      "SuccessfulExit": false
+    },
+    "run_at_load": false,
+    "on_demand": true
+  },
+  "doctor": {
+    "bin_rel": "Contents/MacOS/owo-osrsd",
+    "args": [
+      "--doctor"
+    ],
+    "supports_fix": false,
+    "checks": [
+      {
+        "id": "owod-socket-dial",
+        "kind": "socket_dial",
+        "fix_hint": "Start owod via launchctl or owo doctor --fix so ~/.owo/global/run/owod.sock is listening."
+      },
+      {
+        "id": "osrs-binary-present",
+        "kind": "path_exists",
+        "target_rel": "Contents/MacOS/owo-osrsd",
+        "fix_hint": "Reinstall OwO OSRS.app so Contents/MacOS/owo-osrsd exists inside the bundle prefix."
+      },
+      {
+        "id": "osrs-doctor-command",
+        "kind": "command",
+        "target_rel": "Contents/MacOS/owo-osrsd",
+        "fix_hint": "Run OwO OSRS.app/Contents/MacOS/owo-osrsd --doctor to verify owod.sock peer auth, RuneLite JRE discovery, and capture directory hygiene."
+      }
+    ]
+  },
+  "host_id": "local"
+}
