@@ -167,6 +167,13 @@ else
   fi
 fi
 
+if [ -z "$PLUGIN_JAR_PATH" ]; then
+  DEFAULT_PLUGIN_JAR="$ROOT_DIR/runelite-plugin/build/libs/owo-osrs-bridge.jar"
+  if [ -f "$DEFAULT_PLUGIN_JAR" ] && [ ! -L "$DEFAULT_PLUGIN_JAR" ]; then
+    PLUGIN_JAR_PATH="$DEFAULT_PLUGIN_JAR"
+  fi
+fi
+
 if [ -n "$EXPLICIT_TEAM_ID" ]; then
   EXPLICIT_TEAM_ID="$(printf '%s' "$EXPLICIT_TEAM_ID" | tr '[:lower:]' '[:upper:]')"
   if [[ ! "$EXPLICIT_TEAM_ID" =~ ^[A-Z0-9]{10}$ ]]; then
@@ -321,8 +328,24 @@ dest_manifest = resources_dir / "owo-component.json"
 dest_manifest.write_text(json.dumps(bundle_manifest, indent=2) + "\n", encoding="utf-8")
 
 if src_plugin_jar is not None:
+    import zipfile
+
     dest_jar = resources_dir / "owo-osrs-bridge.jar"
     shutil.copyfile(src_plugin_jar, dest_jar)
+    jar_size = dest_jar.stat().st_size
+    if jar_size == 0 or jar_size >= 51200:
+        raise SystemExit(
+            f"bundled owo-osrs-bridge.jar size {jar_size} bytes outside expected 1..51199 byte range"
+        )
+    with zipfile.ZipFile(dest_jar, "r") as zf:
+        names = zf.namelist()
+        if "dev/owo/osrs/OwoOsrsBridgePlugin.class" not in names:
+            raise SystemExit("bundled owo-osrs-bridge.jar missing OwoOsrsBridgePlugin.class")
+        for entry in names:
+            if entry.startswith(("net/runelite/", "com/google/gson/", "org/slf4j/")):
+                raise SystemExit(
+                    f"bundled owo-osrs-bridge.jar must not shade RuneLite/Gson/SLF4J class: {entry}"
+                )
 
 if sys.platform == "darwin" and shutil.which("plutil"):
     subprocess.run(["plutil", "-lint", str(plist_path)], check=True, stdout=subprocess.DEVNULL)
