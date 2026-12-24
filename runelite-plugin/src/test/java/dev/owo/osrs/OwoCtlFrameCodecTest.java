@@ -13,6 +13,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.EOFException;
 import java.io.IOException;
 import java.nio.charset.StandardCharsets;
+import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
 final class OwoCtlFrameCodecTest {
@@ -48,10 +49,10 @@ final class OwoCtlFrameCodecTest {
 
     @Test
     void oddRequestIdGeneratorProducesStrictlyOddMonotonicIds() {
-        OwoCtlFrameCodec.OddRequestIdGenerator gen = new OwoCtlFrameCodec.OddRequestIdGenerator();
+        AtomicLong seq = new AtomicLong(1L);
         long prev = -1L;
         for (int i = 0; i < 100; i++) {
-            long id = gen.nextId();
+            long id = OwoCtlFrameCodec.nextOddId(seq);
             assertEquals(1L, id & 1L, "request ID must be odd");
             assertTrue(id > prev, "request IDs must strictly increase");
             prev = id;
@@ -60,12 +61,10 @@ final class OwoCtlFrameCodecTest {
 
     @Test
     void rejectsOversizedZeroLengthTrailingNewlineAndTruncatedFrames() {
-        // Encode oversized (> 262_144 B)
         JsonObject huge = new JsonObject();
         huge.addProperty("blob", "x".repeat(OwoCtlFrameCodec.MAX_FRAME_BYTES));
         assertThrows(IOException.class, () -> OwoCtlFrameCodec.encodeFrame(huge));
 
-        // Decode oversized length header (MAX_FRAME_BYTES + 1)
         int over = OwoCtlFrameCodec.MAX_FRAME_BYTES + 1;
         byte[] overHeader = new byte[] {
             (byte) ((over >>> 24) & 0xFF),
@@ -75,27 +74,22 @@ final class OwoCtlFrameCodecTest {
         };
         assertThrows(IOException.class, () -> OwoCtlFrameCodec.readFrame(new ByteArrayInputStream(overHeader)));
 
-        // Decode high-bit unsigned u32 length (0x80000001)
         byte[] highBit = new byte[] {(byte) 0x80, 0x00, 0x00, 0x01};
         assertThrows(IOException.class, () -> OwoCtlFrameCodec.readFrame(new ByteArrayInputStream(highBit)));
 
-        // Decode zero-length header
         byte[] zeroHeader = new byte[] {0, 0, 0, 0};
         assertThrows(IOException.class, () -> OwoCtlFrameCodec.readFrame(new ByteArrayInputStream(zeroHeader)));
 
-        // Decode trailing LF rejected
         byte[] bodyWithLf = "{}\n".getBytes(StandardCharsets.UTF_8);
         byte[] lfFrame = new byte[4 + bodyWithLf.length];
         lfFrame[3] = (byte) bodyWithLf.length;
         System.arraycopy(bodyWithLf, 0, lfFrame, 4, bodyWithLf.length);
         assertThrows(IOException.class, () -> OwoCtlFrameCodec.readFrame(new ByteArrayInputStream(lfFrame)));
 
-        // Truncated header & body throw EOFException
         assertThrows(EOFException.class, () -> OwoCtlFrameCodec.readFrame(new ByteArrayInputStream(new byte[] {0, 0})));
         assertThrows(EOFException.class, () -> OwoCtlFrameCodec.readFrame(
             new ByteArrayInputStream(new byte[] {0, 0, 0, 10, '{', '}'})));
 
-        // Non-object JSON rejected
         byte[] arrBody = "[1,2,3]".getBytes(StandardCharsets.UTF_8);
         byte[] arrFrame = new byte[4 + arrBody.length];
         arrFrame[3] = (byte) arrBody.length;

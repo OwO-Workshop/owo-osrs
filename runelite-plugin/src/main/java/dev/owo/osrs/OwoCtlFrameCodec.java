@@ -7,6 +7,7 @@ import com.google.gson.JsonElement;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParseException;
 import com.google.gson.JsonParser;
+import com.google.gson.JsonPrimitive;
 import java.io.EOFException;
 import java.io.IOException;
 import java.io.InputStream;
@@ -15,11 +16,14 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Function;
 
 /**
- * Framed {@code owo-ctl} v2 wire codec: {@code u32 BE} length prefix + UTF-8 JSON object
- * ({@code <= 262_144} bytes, no trailing CR/LF, Gson 2.8.5 compatible).
+ * Framed {@code owo-ctl} v2 wire codec ({@code u32 BE} length + UTF-8 JSON, {@code <= 262_144} B,
+ * no trailing CR/LF, Gson 2.8.5 compatible) plus shared JSON/path helpers.
  */
 public final class OwoCtlFrameCodec {
     public static final int MAX_FRAME_BYTES = 262_144;
@@ -34,26 +38,18 @@ public final class OwoCtlFrameCodec {
     private OwoCtlFrameCodec() {
     }
 
-    /** Generates strictly odd client request IDs ({@code 1, 3, 5, ...}) per owo-ctl v2 parity rules. */
-    public static final class OddRequestIdGenerator {
-        private final AtomicLong next = new AtomicLong(1L);
-
-        public long nextId() {
-            return next.getAndAdd(2L);
-        }
+    /** Returns strictly odd client request IDs ({@code 1, 3, 5, ...}) per owo-ctl v2 parity rules. */
+    public static long nextOddId(AtomicLong seq) {
+        return seq.getAndAdd(2L);
     }
 
     public static byte[] encodeFrame(JsonObject payload) throws IOException {
         if (payload == null) {
             throw new IOException("Frame payload must not be null");
         }
-        String json = GSON.toJson(payload);
-        byte[] body = json.getBytes(StandardCharsets.UTF_8);
-        if (body.length == 0) {
-            throw new IOException("Zero-length frame payload is forbidden");
-        }
-        if (body.length > MAX_FRAME_BYTES) {
-            throw new IOException("Frame size " + body.length + " exceeds cap " + MAX_FRAME_BYTES);
+        byte[] body = GSON.toJson(payload).getBytes(StandardCharsets.UTF_8);
+        if (body.length == 0 || body.length > MAX_FRAME_BYTES) {
+            throw new IOException("Frame size " + body.length + " outside 1.." + MAX_FRAME_BYTES);
         }
         byte last = body[body.length - 1];
         if (last == '\n' || last == '\r') {
@@ -70,15 +66,11 @@ public final class OwoCtlFrameCodec {
     }
 
     public static void writeFrame(OutputStream out, JsonObject payload) throws IOException {
-        byte[] frame = encodeFrame(payload);
-        out.write(frame);
+        out.write(encodeFrame(payload));
         out.flush();
     }
 
-    /**
-     * Reads one {@code u32 BE} length-prefixed JSON object from {@code in}.
-     * Returns {@code null} on clean EOF at a frame boundary.
-     */
+    /** Reads one {@code u32 BE} JSON object frame; returns {@code null} on clean boundary EOF. */
     public static JsonObject readFrame(InputStream in) throws IOException {
         byte[] header = new byte[4];
         int headerRead = 0;
@@ -97,9 +89,8 @@ public final class OwoCtlFrameCodec {
             | ((header[1] & 0xFFL) << 16)
             | ((header[2] & 0xFFL) << 8)
             | (header[3] & 0xFFL);
-
         if (len <= 0 || len > MAX_FRAME_BYTES) {
-            throw new IOException("Frame length " + len + " outside valid range 1.." + MAX_FRAME_BYTES);
+            throw new IOException("Frame length " + len + " outside 1.." + MAX_FRAME_BYTES);
         }
 
         byte[] body = new byte[(int) len];
@@ -111,7 +102,6 @@ public final class OwoCtlFrameCodec {
             }
             bodyRead += n;
         }
-
         byte last = body[body.length - 1];
         if (last == '\n' || last == '\r') {
             throw new IOException("Trailing CR/LF is forbidden on owo-ctl wire frames");
@@ -155,7 +145,6 @@ public final class OwoCtlFrameCodec {
         params.add("client", client);
         params.add("capabilities", new JsonArray());
         params.add("features", new JsonArray());
-
         return buildRequest(id, "hello", params);
     }
 
@@ -196,6 +185,82 @@ public final class OwoCtlFrameCodec {
         return frame;
     }
 
+    public static String toJson(JsonObject object) {
+        return GSON.toJson(object);
+    }
+
+    static Path resolveOwoHome(Function<String, String> env, String userHome) {
+        String raw = env != null ? env.apply("OWO_HOME") : null;
+        if (raw != null && !raw.trim().isEmpty()) {
+            return Paths.get(raw.trim());
+        }
+        return Paths.get(userHome != null ? userHome : ".", ".owo");
+    }
+
+    static String optString(JsonObject obj, String key, String alt) {
+        JsonElement el = pick(obj, key, alt);
+        return (el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isString())
+            ? el.getAsString()
+            : null;
+    }
+
+    static JsonObject optObject(JsonObject obj, String... keys) {
+        for (String key : keys) {
+            JsonElement el = obj.get(key);
+            if (el != null && el.isJsonObject()) {
+                return el.getAsJsonObject();
+            }
+        }
+        return null;
+    }
+
+    static Boolean optBoolean(JsonObject obj, String key, String alt) {
+        JsonElement el = pick(obj, key, alt);
+        return (el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isBoolean())
+            ? el.getAsBoolean()
+            : null;
+    }
+
+    static long optLong(JsonObject obj, String key, long fallback) {
+        JsonElement el = obj.get(key);
+        if (el == null || !el.isJsonPrimitive() || !el.getAsJsonPrimitive().isNumber()) {
+            return fallback;
+        }
+        try {
+            return el.getAsLong();
+        } catch (NumberFormatException ignored) {
+            return fallback;
+        }
+    }
+
+    static Integer optInt(JsonObject obj, String key, String alt) {
+        JsonElement el = pick(obj, key, alt);
+        if (el == null || !el.isJsonPrimitive()) {
+            return null;
+        }
+        JsonPrimitive prim = el.getAsJsonPrimitive();
+        if (!prim.isNumber()) {
+            return null;
+        }
+        try {
+            double val = prim.getAsDouble();
+            if (!Double.isFinite(val) || val < Integer.MIN_VALUE || val > Integer.MAX_VALUE) {
+                return null;
+            }
+            return (int) Math.round(val);
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+    }
+
+    private static JsonElement pick(JsonObject obj, String key, String alt) {
+        JsonElement el = obj.get(key);
+        if ((el == null || el.isJsonNull()) && alt != null) {
+            el = obj.get(alt);
+        }
+        return el;
+    }
+
     private static JsonObject buildRequest(long id, String method, JsonObject params) {
         JsonObject req = new JsonObject();
         req.addProperty("type", "req");
@@ -203,9 +268,5 @@ public final class OwoCtlFrameCodec {
         req.addProperty("method", method);
         req.add("params", params);
         return req;
-    }
-
-    public static String toJson(JsonObject object) {
-        return GSON.toJson(object);
     }
 }

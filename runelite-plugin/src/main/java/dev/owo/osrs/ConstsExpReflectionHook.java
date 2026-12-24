@@ -7,9 +7,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 /**
- * Optional, zero-compile-dependency reflective integration with {@code com.constsexp.ConstsExpPlugin}.
- * Wraps every reflective lookup and invocation in {@code try/catch (Throwable)} with a one-shot
- * warn log so stock RuneLite without {@code ConstsExpPlugin} runs cleanly with zero errors.
+ * Optional, zero-compile-dependency reflective hook for {@code com.constsexp.ConstsExpPlugin}.
+ * Wraps every lookup and call in {@code try/catch (Throwable)} with a one-shot warn log so stock
+ * RuneLite without {@code ConstsExpPlugin} runs cleanly with zero errors.
  */
 public final class ConstsExpReflectionHook {
     public static final String TARGET_CLASS_NAME = "com.constsexp.ConstsExpPlugin";
@@ -19,13 +19,15 @@ public final class ConstsExpReflectionHook {
     private final Supplier<Iterable<?>> pluginSupplier;
     private final String targetClassName;
     private final AtomicBoolean warnLogged = new AtomicBoolean(false);
+    private final Object chimeLock = new Object();
 
+    // shortcut: cached plugin instance is not invalidated on hot-reload; restart bridge plugin if ConstsExpPlugin reloads.
     private volatile Object cachedInstance;
     private volatile Method isAnyAlertFiringMethod;
     private volatile Method getActiveAlertLabelMethod;
     private volatile Method setExternalSoundMutedMethod;
     private volatile Method isExternalSoundMutedMethod;
-    private volatile boolean mutedByBridge = false;
+    private boolean mutedByBridge = false;
 
     public ConstsExpReflectionHook(Supplier<Iterable<?>> pluginSupplier) {
         this(pluginSupplier, TARGET_CLASS_NAME);
@@ -41,89 +43,77 @@ public final class ConstsExpReflectionHook {
     }
 
     public boolean isAnyAlertFiring() {
-        Object instance = resolveInstance();
-        Method method = isAnyAlertFiringMethod;
-        if (instance == null || method == null) {
-            return false;
-        }
-        try {
-            Object res = method.invoke(instance);
-            return Boolean.TRUE.equals(res);
-        } catch (Throwable t) {
-            logWarnOnce("ConstsExpPlugin.isAnyAlertFiring() invocation failed", t);
-            return false;
-        }
+        return Boolean.TRUE.equals(invoke(isAnyAlertFiringMethod, "isAnyAlertFiring"));
     }
 
     public String getActiveAlertLabel() {
-        Object instance = resolveInstance();
-        Method method = getActiveAlertLabelMethod;
-        if (instance == null || method == null) {
-            return null;
-        }
-        try {
-            Object res = method.invoke(instance);
-            return res instanceof String ? (String) res : null;
-        } catch (Throwable t) {
-            logWarnOnce("ConstsExpPlugin.getActiveAlertLabel() invocation failed", t);
-            return null;
-        }
+        Object res = invoke(getActiveAlertLabelMethod, "getActiveAlertLabel");
+        return res instanceof String ? (String) res : null;
     }
 
     public boolean isExternalSoundMuted() {
-        Object instance = resolveInstance();
-        Method method = isExternalSoundMutedMethod;
-        if (instance == null || method == null) {
-            return false;
-        }
-        try {
-            Object res = method.invoke(instance);
-            return Boolean.TRUE.equals(res);
-        } catch (Throwable t) {
-            logWarnOnce("ConstsExpPlugin.isExternalSoundMuted() invocation failed", t);
-            return false;
-        }
+        return Boolean.TRUE.equals(invoke(isExternalSoundMutedMethod, "isExternalSoundMuted"));
     }
 
-    public void setExternalSoundMuted(boolean muted) {
+    public boolean setExternalSoundMuted(boolean muted) {
         Object instance = resolveInstance();
         Method method = setExternalSoundMutedMethod;
         if (instance == null || method == null) {
-            return;
+            return false;
         }
         try {
             method.invoke(instance, muted);
+            return true;
         } catch (Throwable t) {
-            logWarnOnce("ConstsExpPlugin.setExternalSoundMuted(" + muted + ") invocation failed", t);
+            logWarnOnce("ConstsExpPlugin.setExternalSoundMuted(" + muted + ") failed", t);
+            return false;
         }
     }
 
     /** Mutes ConstsExp chimes while connected to OwO (only if not already muted by the user). */
     public void muteChimesForBridge() {
-        if (resolveInstance() == null) {
-            return;
-        }
-        if (!isExternalSoundMuted()) {
-            setExternalSoundMuted(true);
-            mutedByBridge = true;
+        synchronized (chimeLock) {
+            if (resolveInstance() == null || mutedByBridge) {
+                return;
+            }
+            if (!isExternalSoundMuted() && setExternalSoundMuted(true)) {
+                mutedByBridge = true;
+            }
         }
     }
 
     /** Restores ConstsExp chimes if they were muted by this bridge. */
     public void restoreChimes() {
-        if (!mutedByBridge) {
-            return;
+        synchronized (chimeLock) {
+            if (!mutedByBridge) {
+                return;
+            }
+            mutedByBridge = false;
+            setExternalSoundMuted(false);
         }
-        mutedByBridge = false;
-        setExternalSoundMuted(false);
     }
 
     public boolean isMutedByBridge() {
-        return mutedByBridge;
+        synchronized (chimeLock) {
+            return mutedByBridge;
+        }
     }
 
     public boolean wasWarnLogged() {
         return warnLogged.get();
+    }
+
+    private Object invoke(Method method, String name) {
+        Object instance = resolveInstance();
+        if (instance == null || method == null) {
+            return null;
+        }
+        try {
+            return method.invoke(instance);
+        } catch (Throwable t) {
+            logWarnOnce("ConstsExpPlugin." + name + "() failed", t);
+            return null;
+        }
     }
 
     private Object resolveInstance() {

@@ -2,27 +2,24 @@ package dev.owo.osrs;
 
 import java.awt.GraphicsEnvironment;
 import java.awt.Rectangle;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
- * Converts stage logical coordinates between {@code "top_left_logical"} (AWT native) and
+ * Converts stage logical bounds between {@code "top_left_logical"} (AWT native) and
  * {@code "cocoa_bottom_left"} (AppKit screen coordinates) across multi-monitor layouts.
  */
 public final class StageCoordinateConverter {
+    private static final Logger log = LoggerFactory.getLogger(StageCoordinateConverter.class);
+    // shortcut: 1080pt fallback when headless/AWT query fails and mux.stage omits primary_display_height, upgrade if headless config is needed.
     private static final int DEFAULT_PRIMARY_HEIGHT = 1080;
 
-    public enum CoordinateSystem {
-        TOP_LEFT_LOGICAL,
-        COCOA_BOTTOM_LEFT;
-
-        public static CoordinateSystem parse(String raw) {
-            if (raw != null && "cocoa_bottom_left".equalsIgnoreCase(raw.trim())) {
-                return COCOA_BOTTOM_LEFT;
-            }
-            return TOP_LEFT_LOGICAL;
-        }
+    private StageCoordinateConverter() {
     }
 
-    private StageCoordinateConverter() {
+    public static boolean isCocoaBottomLeft(String coordinateSystem) {
+        return coordinateSystem != null
+            && "cocoa_bottom_left".equalsIgnoreCase(coordinateSystem.trim());
     }
 
     public static Rectangle toAwtBounds(
@@ -30,14 +27,13 @@ public final class StageCoordinateConverter {
         int y,
         int width,
         int height,
-        CoordinateSystem system,
+        String coordinateSystem,
         int primaryDisplayHeight
     ) {
-        if (system == CoordinateSystem.COCOA_BOTTOM_LEFT) {
-            int awtY = primaryDisplayHeight - (y + height);
-            return new Rectangle(x, awtY, width, height);
-        }
-        return new Rectangle(x, y, width, height);
+        int awtY = isCocoaBottomLeft(coordinateSystem)
+            ? primaryDisplayHeight - (y + height)
+            : y;
+        return new Rectangle(x, awtY, width, height);
     }
 
     public static int detectPrimaryDisplayHeight() {
@@ -50,7 +46,8 @@ public final class StageCoordinateConverter {
                 .getDefaultConfiguration()
                 .getBounds();
             return bounds.height > 0 ? bounds.height : DEFAULT_PRIMARY_HEIGHT;
-        } catch (Throwable ignored) {
+        } catch (Throwable t) {
+            log.debug("Falling back to default primary display height {}: {}", DEFAULT_PRIMARY_HEIGHT, t.toString());
             return DEFAULT_PRIMARY_HEIGHT;
         }
     }

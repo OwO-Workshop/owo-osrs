@@ -34,7 +34,9 @@ jobs:
           distribution: temurin
           java-version: '17'
           cache: gradle
-          cache-dependency-path: runelite-plugin/build.gradle
+          cache-dependency-path: |
+            runelite-plugin/build.gradle
+            runelite-plugin/gradle/wrapper/gradle-wrapper.properties
 
       - name: Run scripts/ci.sh
         run: bash scripts/ci.sh

@@ -1,7 +1,6 @@
 package dev.owo.osrs;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -25,7 +24,7 @@ import org.junit.jupiter.api.io.TempDir;
 
 final class BridgeStdioTransportTest {
     @Test
-    void binaryResolutionPrefersEnvOverFallbackAndBackoffCapsAt30Seconds(@TempDir Path tempDir) throws Exception {
+    void binaryResolutionPrefersEnvFallsBackOnInvalidPathAndBackoffCapsAt30s(@TempDir Path tempDir) throws Exception {
         Path envBin = tempDir.resolve("env-osrsd");
         Files.writeString(envBin, "#!/bin/sh\nexit 0\n");
         Files.setPosixFilePermissions(envBin, PosixFilePermissions.fromString("rwxr-xr-x"));
@@ -40,6 +39,12 @@ final class BridgeStdioTransportTest {
         env.put("OWO_HOME", tempDir.resolve("owo-home").toString());
         assertEquals(envBin, BridgeStdioTransport.resolveOsrsdBinary(env::get, tempDir.toString()));
 
+        // Invalid relative / NUL OWO_OSRSD_BIN safely skips to fallback (never throws)
+        env.put("OWO_OSRSD_BIN", "../relative\u0000bad");
+        Path resolved = BridgeStdioTransport.resolveOsrsdBinary(env::get, tempDir.toString());
+        assertNotNull(resolved);
+        assertTrue(Files.isExecutable(resolved));
+
         // Verify backoff schedule: 250 -> 500 -> ... -> 30_000 cap
         long b = BridgeStdioTransport.INITIAL_BACKOFF_MS;
         assertEquals(250L, b);
@@ -52,7 +57,7 @@ final class BridgeStdioTransportTest {
     }
 
     @Test
-    void fullHandshakeStageDeltaEventsAndPingPongOverFramedPipes() throws Exception {
+    void fullHandshakeBufferedSnapshotStageDeltaEventsPingPongAndCallError() throws Exception {
         PipedOutputStream clientToServer = new PipedOutputStream();
         PipedInputStream serverRead = new PipedInputStream(clientToServer, 64 * 1024);
         PipedOutputStream serverToClient = new PipedOutputStream();
@@ -63,6 +68,7 @@ final class BridgeStdioTransportTest {
         CompletableFuture<Boolean> stageRemoved = new CompletableFuture<>();
         CompletableFuture<String> screenshotReq = new CompletableFuture<>();
         CompletableFuture<Boolean> closeForce = new CompletableFuture<>();
+        CompletableFuture<Boolean> callErrorSeen = new CompletableFuture<>();
 
         AtomicBoolean opened = new AtomicBoolean(false);
         BridgeStdioTransport transport = new BridgeStdioTransport(
@@ -77,7 +83,13 @@ final class BridgeStdioTransportTest {
                 }
 
                 @Override
+                public void onCallError() {
+                    callErrorSeen.complete(true);
+                }
+
+                @Override
                 public void onStageUpdate(StageSnapshot snapshot) {
+                    assertTrue(connected.isDone(), "stage update must not fire before handshake completes");
                     initialStage.complete(snapshot);
                 }
 
@@ -175,7 +187,7 @@ final class BridgeStdioTransportTest {
 
             assertTrue(connected.get(3, TimeUnit.SECONDS));
             StageSnapshot snap = initialStage.get(3, TimeUnit.SECONDS);
-            assertEquals(800, snap.getWidth());
+            assertEquals(800, snap.width);
 
             // 4. Send ping -> expect pong with matching ts_ms
             JsonObject ping = new JsonObject();
@@ -210,7 +222,7 @@ final class BridgeStdioTransportTest {
             sendEventEmit(serverToClient, "osrs.cmd.close", closePayload);
             assertTrue(closeForce.get(3, TimeUnit.SECONDS));
 
-            // 7. Outbound service.call uses next odd ID (7)
+            // 7. Outbound service.call uses next odd ID (7); non-OK response triggers onCallError
             JsonObject bsArgs = new JsonObject();
             bsArgs.addProperty("bridge_connected", true);
             assertTrue(transport.sendServiceCall("osrs", "bridge_state", bsArgs));
@@ -218,6 +230,14 @@ final class BridgeStdioTransportTest {
             assertEquals(7L, callFrame.get("id").getAsLong());
             assertEquals("service.call", callFrame.get("method").getAsString());
             assertEquals("bridge_state", callFrame.getAsJsonObject("params").get("action").getAsString());
+
+            JsonObject errRes = new JsonObject();
+            errRes.addProperty("type", "res");
+            errRes.addProperty("id", 7L);
+            errRes.addProperty("ok", false);
+            errRes.addProperty("error", "UNAVAILABLE");
+            OwoCtlFrameCodec.writeFrame(serverToClient, errRes);
+            assertTrue(callErrorSeen.get(3, TimeUnit.SECONDS));
         } finally {
             transport.stop();
             serverToClient.close();

@@ -8,6 +8,8 @@ import java.lang.reflect.Field;
 import javax.swing.JFrame;
 import javax.swing.SwingUtilities;
 import net.runelite.client.ui.ContainableFrame;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Narrow window seam for RuneLite's main {@link JFrame}/{@link ContainableFrame}.
@@ -39,17 +41,13 @@ public interface FrameAdapter {
 
     /** Production Swing/AWT adapter backed by RuneLite's {@link JFrame}. */
     final class AwtFrameAdapter implements FrameAdapter {
+        private static final Logger log = LoggerFactory.getLogger(AwtFrameAdapter.class);
         private final JFrame frame;
-        private ContainableFrame.Mode trackedMode;
+        private ContainableFrame.Mode lastWrittenMode;
 
         public AwtFrameAdapter(JFrame frame) {
             this.frame = frame;
-            this.trackedMode = readInitialMode(frame);
-        }
-
-        public static FrameAdapter locate(Component canvas) {
-            JFrame found = locateJFrame(canvas);
-            return found != null ? new AwtFrameAdapter(found) : null;
+            this.lastWrittenMode = readLiveMode(frame);
         }
 
         public static JFrame locateJFrame(Component canvas) {
@@ -119,7 +117,8 @@ public interface FrameAdapter {
 
         @Override
         public ContainableFrame.Mode getContainedInScreen() {
-            return trackedMode;
+            ContainableFrame.Mode live = readLiveMode(frame);
+            return live != null ? live : lastWrittenMode;
         }
 
         @Override
@@ -130,7 +129,7 @@ public interface FrameAdapter {
             if (frame instanceof ContainableFrame) {
                 ((ContainableFrame) frame).setContainedInScreen(mode);
             }
-            trackedMode = mode;
+            lastWrittenMode = mode;
         }
 
         @Override
@@ -138,7 +137,7 @@ public interface FrameAdapter {
             frame.dispatchEvent(new WindowEvent(frame, WindowEvent.WINDOW_CLOSING));
         }
 
-        private static ContainableFrame.Mode readInitialMode(JFrame frame) {
+        private static ContainableFrame.Mode readLiveMode(JFrame frame) {
             if (frame instanceof ContainableFrame) {
                 try {
                     Field field = ContainableFrame.class.getDeclaredField("containedInScreen");
@@ -147,8 +146,8 @@ public interface FrameAdapter {
                     if (value instanceof ContainableFrame.Mode) {
                         return (ContainableFrame.Mode) value;
                     }
-                } catch (Throwable ignored) {
-                    // Fallback to RuneLite's default mode if field name changes in future versions.
+                } catch (Throwable t) {
+                    log.debug("Could not reflect ContainableFrame.containedInScreen: {}", t.toString());
                 }
             }
             return ContainableFrame.Mode.RESIZING;

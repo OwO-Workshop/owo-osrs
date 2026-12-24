@@ -107,7 +107,6 @@ final class StageDockControllerTest {
                 () -> frame,
                 Runnable::run,
                 sched,
-                false,
                 () -> 1080,
                 reportedDocked::set,
                 0L
@@ -116,11 +115,8 @@ final class StageDockControllerTest {
             // 1. DOCK_FRONT: de-iconifies, saves ALWAYS -> NEVER, sets bounds, alwaysOnTop=true, toFront
             ctrl.applyStageNow(new StageSnapshot(
                 true, false, true, true, false, true,
-                100, 120, 900, 650,
-                StageCoordinateConverter.CoordinateSystem.TOP_LEFT_LOGICAL,
-                null
+                100, 120, 900, 650, "top_left_logical", null
             ));
-            assertEquals(StageDockController.DockState.DOCK_FRONT, ctrl.getLastState());
             assertTrue(ctrl.isDocked());
             assertTrue(reportedDocked.get());
             assertEquals(ContainableFrame.Mode.NEVER, frame.containedMode);
@@ -129,48 +125,35 @@ final class StageDockControllerTest {
             assertTrue(frame.alwaysOnTop);
             assertTrue(frame.calls.contains("toFront"));
 
-            // 2. RELEASE_TOP via modalOverlayOpen: releases alwaysOnTop
+            // 2. RELEASE_TOP via modalOverlayOpen & nativeFullscreen
             ctrl.applyStageNow(new StageSnapshot(
                 true, false, true, true, true, true,
-                100, 120, 900, 650,
-                StageCoordinateConverter.CoordinateSystem.TOP_LEFT_LOGICAL,
-                null
+                100, 120, 900, 650, "top_left_logical", null
             ));
-            assertEquals(StageDockController.DockState.RELEASE_TOP, ctrl.getLastState());
             assertFalse(frame.alwaysOnTop);
 
-            // Re-dock then test nativeFullscreen, !muxFrontmost, !muxVisible
             ctrl.applyStageNow(new StageSnapshot(
                 true, false, true, true, false, true,
-                100, 120, 900, 650,
-                StageCoordinateConverter.CoordinateSystem.TOP_LEFT_LOGICAL,
-                null
+                100, 120, 900, 650, "top_left_logical", null
             ));
             assertTrue(frame.alwaysOnTop);
 
             ctrl.applyStageNow(new StageSnapshot(
                 true, true, true, true, false, true,
-                100, 120, 900, 650,
-                StageCoordinateConverter.CoordinateSystem.TOP_LEFT_LOGICAL,
-                null
+                100, 120, 900, 650, "top_left_logical", null
             ));
             assertFalse(frame.alwaysOnTop);
 
             // 3. PARK_BACK (!selected): releases alwaysOnTop and calls toBack()
             ctrl.applyStageNow(new StageSnapshot(
                 true, false, true, true, false, true,
-                100, 120, 900, 650,
-                StageCoordinateConverter.CoordinateSystem.TOP_LEFT_LOGICAL,
-                null
+                100, 120, 900, 650, "top_left_logical", null
             ));
             assertTrue(frame.alwaysOnTop);
             ctrl.applyStageNow(new StageSnapshot(
                 true, false, true, true, false, false,
-                100, 120, 900, 650,
-                StageCoordinateConverter.CoordinateSystem.TOP_LEFT_LOGICAL,
-                null
+                100, 120, 900, 650, "top_left_logical", null
             ));
-            assertEquals(StageDockController.DockState.PARK_BACK, ctrl.getLastState());
             assertFalse(frame.alwaysOnTop);
             assertFalse(ctrl.isDocked());
             assertFalse(reportedDocked.get());
@@ -179,15 +162,12 @@ final class StageDockControllerTest {
             // 4. Re-dock then mux.stage removed -> undock & restore ContainableFrame.Mode.ALWAYS
             ctrl.applyStageNow(new StageSnapshot(
                 true, false, true, true, false, true,
-                100, 120, 900, 650,
-                StageCoordinateConverter.CoordinateSystem.TOP_LEFT_LOGICAL,
-                null
+                100, 120, 900, 650, "top_left_logical", null
             ));
             assertTrue(frame.alwaysOnTop);
             assertEquals(ContainableFrame.Mode.NEVER, frame.containedMode);
 
             ctrl.onStageRemoved();
-            assertEquals(StageDockController.DockState.UNDOCKED, ctrl.getLastState());
             assertFalse(frame.alwaysOnTop);
             assertFalse(ctrl.isDocked());
             assertEquals(ContainableFrame.Mode.ALWAYS, frame.containedMode, "saved Mode must be restored");
@@ -197,7 +177,7 @@ final class StageDockControllerTest {
     }
 
     @Test
-    void jitterDeadbandSkipsOnePointDeltasAndCoalescesRapidDragUpdates() throws Exception {
+    void jitterDeadbandCoalescingAndStaleFlushAfterStageRemovedGuard() throws Exception {
         MockFrameAdapter frame = new MockFrameAdapter();
         ScheduledExecutorService sched = Executors.newSingleThreadScheduledExecutor();
         try {
@@ -205,36 +185,28 @@ final class StageDockControllerTest {
                 () -> frame,
                 Runnable::run,
                 sched,
-                false,
                 () -> 1080,
                 null,
                 16L
             );
 
-            // Initial apply directly
             ctrl.applyStageNow(new StageSnapshot(
                 true, false, true, true, false, true,
-                200, 200, 800, 600,
-                StageCoordinateConverter.CoordinateSystem.TOP_LEFT_LOGICAL,
-                null
+                200, 200, 800, 600, "top_left_logical", null
             ));
             assertEquals(1, frame.setBoundsCalls.get());
 
             // <= 1pt jitter in every axis MUST be skipped
             ctrl.applyStageNow(new StageSnapshot(
                 true, false, true, true, false, true,
-                201, 199, 801, 599,
-                StageCoordinateConverter.CoordinateSystem.TOP_LEFT_LOGICAL,
-                null
+                201, 199, 801, 599, "top_left_logical", null
             ));
             assertEquals(1, frame.setBoundsCalls.get(), "<= 1pt delta must not trigger setBounds");
 
             // 2pt delta triggers setBounds
             ctrl.applyStageNow(new StageSnapshot(
                 true, false, true, true, false, true,
-                202, 200, 800, 600,
-                StageCoordinateConverter.CoordinateSystem.TOP_LEFT_LOGICAL,
-                null
+                202, 200, 800, 600, "top_left_logical", null
             ));
             assertEquals(2, frame.setBoundsCalls.get());
 
@@ -243,14 +215,33 @@ final class StageDockControllerTest {
             for (int i = 1; i <= 15; i++) {
                 ctrl.onStageUpdate(new StageSnapshot(
                     true, false, true, true, false, true,
-                    202 + i * 10, 200, 800, 600,
-                    StageCoordinateConverter.CoordinateSystem.TOP_LEFT_LOGICAL,
-                    null
+                    202 + i * 10, 200, 800, 600, "top_left_logical", null
                 ));
             }
             Thread.sleep(60L);
             assertEquals(beforeBurst + 1, frame.setBoundsCalls.get(), "rapid burst must coalesce to 1 apply");
             assertEquals(new Rectangle(352, 200, 800, 600), frame.bounds);
+
+            // Generation guard: queued flush runnable executed AFTER onStageRemoved must NOT re-dock!
+            List<Runnable> manualEdt = new ArrayList<>();
+            StageDockController guarded = new StageDockController(
+                () -> frame,
+                manualEdt::add,
+                sched,
+                () -> 1080,
+                null,
+                0L
+            );
+            guarded.onStageUpdate(new StageSnapshot(
+                true, false, true, true, false, true,
+                400, 400, 800, 600, "top_left_logical", null
+            ));
+            guarded.onStageRemoved();
+            // Simulate out-of-order EDT execution where removal runs before stale flush runnable
+            manualEdt.get(1).run();
+            manualEdt.get(0).run();
+            assertFalse(frame.alwaysOnTop, "stale flush runnable after onStageRemoved must not re-dock");
+            assertFalse(guarded.isDocked());
         } finally {
             sched.shutdownNow();
         }

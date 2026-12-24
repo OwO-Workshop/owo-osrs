@@ -12,6 +12,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import org.junit.jupiter.api.Test;
 
@@ -23,17 +24,23 @@ final class AlertsAndConstsExpTest {
     }
 
     @Test
-    void notificationCoalescingTruncationFocusClearAndDeduplication() {
+    void notificationCoalescingTruncationFocusClearDeduplicationAndDisconnectPayload() {
         List<JsonObject> sent = new ArrayList<>();
+        AtomicBoolean sendSucceeds = new AtomicBoolean(true);
         AtomicLong nowMs = new AtomicLong(1_000L);
         ScheduledExecutorService sched = Executors.newSingleThreadScheduledExecutor();
         try {
             AlertForwarder forwarder = new AlertForwarder(
-                sent::add,
+                payload -> {
+                    if (!sendSucceeds.get()) {
+                        return false;
+                    }
+                    sent.add(payload);
+                    return true;
+                },
                 new ConstsExpReflectionHook(Collections::emptyList),
                 nowMs::get,
                 sched,
-                false,
                 500L,
                 4242L
             );
@@ -48,35 +55,52 @@ final class AlertsAndConstsExpTest {
             forwarder.onGameStateChanged("LOGGED_IN", 330);
             assertEquals(2, sent.size(), "identical bridge_state must be deduplicated");
 
+            // Failed send must NOT advance dedup cache
+            sendSucceeds.set(false);
+            forwarder.onDockedChanged(true);
+            assertEquals(2, sent.size());
+            sendSucceeds.set(true);
+            forwarder.onGameStateChanged("LOGGED_IN", 330);
+            assertEquals(3, sent.size(), "retry after failed send must emit");
+            assertTrue(sent.get(2).get("docked").getAsBoolean());
+
             // Notification > 256 chars + control chars -> truncated to <= 256 chars
             String longMsg = "Alert:\u0007\n" + "A".repeat(400);
             forwarder.onNotificationFired(longMsg);
-            assertEquals(3, sent.size());
-            String reason = sent.get(2).get("attention_reason").getAsString();
+            assertEquals(4, sent.size());
+            String reason = sent.get(3).get("attention_reason").getAsString();
             assertTrue(reason.length() <= AlertForwarder.MAX_MESSAGE_CHARS);
             assertFalse(reason.contains("\n"));
             assertFalse(reason.contains("\u0007"));
-            assertTrue(sent.get(2).get("needs_attention").getAsBoolean());
+            assertTrue(sent.get(3).get("needs_attention").getAsBoolean());
 
             // Rapid second notification within 500ms coalesces instead of emitting immediately
             nowMs.addAndGet(100L);
             forwarder.onNotificationFired("Idle warning 2");
-            assertEquals(3, sent.size(), "notification inside 500ms window must coalesce");
+            assertEquals(4, sent.size(), "notification inside 500ms window must coalesce");
             nowMs.addAndGet(450L);
             forwarder.flushDebouncedNotification();
-            assertEquals(4, sent.size());
-            assertEquals("Idle warning 2", sent.get(3).get("attention_reason").getAsString());
+            assertEquals(5, sent.size());
+            assertEquals("Idle warning 2", sent.get(4).get("attention_reason").getAsString());
 
             // Focus / mouse click clears attention and restores World subtitle
             forwarder.onUserInteraction();
-            assertEquals(5, sent.size());
-            assertFalse(sent.get(4).get("needs_attention").getAsBoolean());
-            assertTrue(sent.get(4).get("attention_reason").isJsonNull());
-            assertEquals("World 330", sent.get(4).get("subtitle").getAsString());
+            assertEquals(6, sent.size());
+            assertFalse(sent.get(5).get("needs_attention").getAsBoolean());
+            assertTrue(sent.get(5).get("attention_reason").isJsonNull());
+            assertEquals("World 330", sent.get(5).get("subtitle").getAsString());
 
             // Repeat clear is a deduplicated no-op
             forwarder.onUserInteraction();
-            assertEquals(5, sent.size());
+            assertEquals(6, sent.size());
+
+            // Disconnect best-effort omits running and pid so owo-osrsd preserves managed-child state
+            forwarder.sendDisconnectedBestEffort();
+            assertEquals(7, sent.size());
+            JsonObject disc = sent.get(6);
+            assertFalse(disc.get("bridge_connected").getAsBoolean());
+            assertFalse(disc.has("running"), "disconnect payload must omit running");
+            assertFalse(disc.has("pid"), "disconnect payload must omit pid");
         } finally {
             sched.shutdownNow();
         }
@@ -90,7 +114,6 @@ final class AlertsAndConstsExpTest {
         assertTrue(hook.isAvailable());
         assertFalse(hook.isExternalSoundMuted());
 
-        // Bridge mutes chimes when unmuted, then restores on disconnect/shutdown
         hook.muteChimesForBridge();
         assertTrue(mockPlugin.soundMuted);
         assertTrue(hook.isMutedByBridge());
@@ -98,16 +121,25 @@ final class AlertsAndConstsExpTest {
         assertFalse(mockPlugin.soundMuted);
         assertFalse(hook.isMutedByBridge());
 
-        // If user already muted chimes, bridge must NOT unmute them on restore
+        // Pre-existing user mute must be preserved
         mockPlugin.soundMuted = true;
         hook.muteChimesForBridge();
         assertFalse(hook.isMutedByBridge());
         hook.restoreChimes();
         assertTrue(mockPlugin.soundMuted, "pre-existing user mute must be preserved");
 
-        // Alert forwarding on GameTick + clear when alert stops
         List<JsonObject> sent = new ArrayList<>();
-        AlertForwarder forwarder = new AlertForwarder(sent::add, hook, System::currentTimeMillis, null, false, 0L, 100L);
+        AlertForwarder forwarder = new AlertForwarder(
+            payload -> {
+                sent.add(payload);
+                return true;
+            },
+            hook,
+            System::currentTimeMillis,
+            null,
+            0L,
+            100L
+        );
         forwarder.onConnected();
         int baseCount = sent.size();
 
@@ -118,11 +150,9 @@ final class AlertsAndConstsExpTest {
         assertTrue(sent.get(sent.size() - 1).get("needs_attention").getAsBoolean());
         assertEquals("Low Prayer (12)", sent.get(sent.size() - 1).get("attention_reason").getAsString());
 
-        // Same firing alert on next tick is deduplicated
         forwarder.onGameTick();
         assertEquals(baseCount + 1, sent.size());
 
-        // Alert stops -> clears attention
         mockPlugin.alertFiring = false;
         mockPlugin.activeLabel = null;
         forwarder.onGameTick();
@@ -147,7 +177,6 @@ final class AlertsAndConstsExpTest {
         assertTrue(broken.isAvailable());
         assertFalse(broken.isAnyAlertFiring());
         assertTrue(broken.wasWarnLogged(), "reflective failure should log one-shot warning");
-        // Repeated invocations continue to return safely without throwing
         assertFalse(broken.isAnyAlertFiring());
         assertNull(broken.getActiveAlertLabel());
     }

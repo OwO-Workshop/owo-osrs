@@ -10,8 +10,12 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
+import java.nio.file.InvalidPathException;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Function;
@@ -38,6 +42,8 @@ public final class BridgeStdioTransport {
         void onConnected();
 
         void onDisconnected();
+
+        void onCallError();
 
         void onStageUpdate(StageSnapshot snapshot);
 
@@ -70,8 +76,7 @@ public final class BridgeStdioTransport {
 
     private final AtomicBoolean running = new AtomicBoolean(false);
     private final Object writeLock = new Object();
-    private final OwoCtlFrameCodec.OddRequestIdGenerator idGenerator =
-        new OwoCtlFrameCodec.OddRequestIdGenerator();
+    private final AtomicLong nextOddId = new AtomicLong(1L);
 
     private volatile OutputStream activeOut;
     private volatile ChildConnection activeConn;
@@ -94,39 +99,38 @@ public final class BridgeStdioTransport {
     }
 
     /**
-     * Resolves {@code owo-osrsd} binary in strict order:
-     * <ol>
-     *   <li>{@code OWO_OSRSD_BIN} environment variable</li>
-     *   <li>{@code /Applications/OwO OSRS.app/Contents/MacOS/owo-osrsd}</li>
-     *   <li>{@code <OWO_HOME>/global/releases/current/libexec/owo-osrsd}</li>
-     * </ol>
+     * Resolves {@code owo-osrsd} binary in order: {@code OWO_OSRSD_BIN} ->
+     * {@code /Applications/OwO OSRS.app/Contents/MacOS/owo-osrsd} ->
+     * {@code <OWO_HOME>/global/releases/current/libexec/owo-osrsd}.
      */
     public static Path resolveOsrsdBinary(Function<String, String> env, String userHome) {
         String envBin = env != null ? env.apply("OWO_OSRSD_BIN") : null;
-        if (envBin != null && !envBin.trim().isEmpty()) {
-            Path p = Paths.get(envBin.trim());
-            if (isUsableExecutable(p)) {
-                return p;
-            }
+        Path validatedEnv = parseSafeAbsoluteExecutable(envBin);
+        if (validatedEnv != null) {
+            return validatedEnv;
         }
         Path appBin = Paths.get(DEFAULT_APP_OSRSD_BIN);
         if (isUsableExecutable(appBin)) {
             return appBin;
         }
-        Path owoHome = resolveOwoHome(env, userHome);
-        Path releaseBin = owoHome.resolve("global/releases/current/libexec/owo-osrsd");
-        if (isUsableExecutable(releaseBin)) {
-            return releaseBin;
-        }
-        return null;
+        Path releaseBin = OwoCtlFrameCodec.resolveOwoHome(env, userHome)
+            .resolve("global/releases/current/libexec/owo-osrsd");
+        return isUsableExecutable(releaseBin) ? releaseBin : null;
     }
 
     public static Path resolveSocketPath(Function<String, String> env, String userHome) {
         String envSock = env != null ? env.apply("OWO_CTL_SOCK") : null;
         if (envSock != null && !envSock.trim().isEmpty()) {
-            return Paths.get(envSock.trim());
+            try {
+                Path p = Paths.get(envSock.trim());
+                if (p.isAbsolute()) {
+                    return p;
+                }
+            } catch (InvalidPathException e) {
+                log.warn("Ignoring invalid OWO_CTL_SOCK '{}': {}", envSock, e.getMessage());
+            }
         }
-        return resolveOwoHome(env, userHome).resolve("global/run/owod.sock");
+        return OwoCtlFrameCodec.resolveOwoHome(env, userHome).resolve("global/run/owod.sock");
     }
 
     static long nextBackoffMs(long currentMs) {
@@ -160,22 +164,18 @@ public final class BridgeStdioTransport {
     }
 
     public boolean sendServiceCall(String serviceId, String action, JsonObject arguments) {
-        long id = idGenerator.nextId();
+        long id = OwoCtlFrameCodec.nextOddId(nextOddId);
         JsonObject req = OwoCtlFrameCodec.buildServiceCallRequest(id, serviceId, action, arguments);
-        return sendFrame(req);
-    }
-
-    public boolean sendFrame(JsonObject frame) {
         synchronized (writeLock) {
             OutputStream out = activeOut;
             if (out == null) {
                 return false;
             }
             try {
-                OwoCtlFrameCodec.writeFrame(out, frame);
+                OwoCtlFrameCodec.writeFrame(out, req);
                 return true;
             } catch (IOException e) {
-                log.debug("Failed writing frame to owo-osrsd bridge-stdio: {}", e.getMessage());
+                log.debug("Failed writing {} to bridge-stdio: {}", action, e.getMessage());
                 return false;
             }
         }
@@ -187,16 +187,29 @@ public final class BridgeStdioTransport {
             boolean connected = false;
             try (ChildConnection conn = connectionFactory.open()) {
                 activeConn = conn;
+                List<JsonObject> bufferedNotifications = new ArrayList<>();
+                List<StageSnapshot> initialSnapshots = new ArrayList<>();
+
+                // Keep activeOut private during handshake so concurrent service.call writes cannot precede hello.
+                performHandshake(conn.input(), conn.output(), initialSnapshots, bufferedNotifications);
+
                 synchronized (writeLock) {
                     activeOut = conn.output();
                 }
-
-                performHandshake(conn.input());
                 connected = true;
                 backoffMs = INITIAL_BACKOFF_MS;
                 listener.onConnected();
 
-                readLoop(conn.input());
+                for (StageSnapshot snap : initialSnapshots) {
+                    listener.onStageUpdate(snap);
+                }
+                for (JsonObject notifyFrame : bufferedNotifications) {
+                    if (!dispatchNotification(notifyFrame)) {
+                        throw new IOException("hub.draining received during handshake");
+                    }
+                }
+
+                readLoop(conn.input(), conn.output());
             } catch (IOException e) {
                 if (running.get()) {
                     log.debug("owo-osrs-bridge transport disconnected: {}", e.getMessage());
@@ -228,95 +241,134 @@ public final class BridgeStdioTransport {
         }
     }
 
-    private void performHandshake(InputStream in) throws IOException {
+    private void performHandshake(
+        InputStream in,
+        OutputStream out,
+        List<StageSnapshot> initialSnapshots,
+        List<JsonObject> bufferedNotifications
+    ) throws IOException {
         String instanceId = "owo-osrs-bridge-" + pid + "-" + INSTANCE_SEQ.getAndIncrement();
 
-        // 1. hello (role: "client", odd id)
-        long helloId = idGenerator.nextId();
-        writeOrThrow(OwoCtlFrameCodec.buildHelloRequest(helloId, pluginVersion, pid, instanceId));
-        awaitOkResponse(in, helloId, "hello");
+        long helloId = OwoCtlFrameCodec.nextOddId(nextOddId);
+        writeLocked(out, OwoCtlFrameCodec.buildHelloRequest(helloId, pluginVersion, pid, instanceId));
+        awaitOkResponse(in, out, helloId, "hello", bufferedNotifications);
 
-        // 2. state.watch { service_id: "mux", key: "mux.stage" }
-        long watchId = idGenerator.nextId();
-        writeOrThrow(OwoCtlFrameCodec.buildStateWatchRequest(watchId, "mux", "mux.stage"));
-        JsonObject watchRes = awaitOkResponse(in, watchId, "state.watch");
-        applyWatchSnapshot(watchRes);
+        long watchId = OwoCtlFrameCodec.nextOddId(nextOddId);
+        writeLocked(out, OwoCtlFrameCodec.buildStateWatchRequest(watchId, "mux", "mux.stage"));
+        JsonObject watchRes = awaitOkResponse(in, out, watchId, "state.watch", bufferedNotifications);
+        collectWatchSnapshot(watchRes, initialSnapshots);
 
-        // 3. events.subscribe { topics: ["osrs.cmd.close", "osrs.cmd.screenshot"] }
-        // Exact topics match owo-ctl::is_valid_topic_pattern (which allows only single-segment `ns.*`).
-        long subId = idGenerator.nextId();
-        writeOrThrow(OwoCtlFrameCodec.buildEventsSubscribeRequest(
-            subId,
-            TOPIC_CMD_CLOSE,
-            TOPIC_CMD_SCREENSHOT
-        ));
-        awaitOkResponse(in, subId, "events.subscribe");
+        // Exact topics match owo-ctl::is_valid_topic_pattern (multi-segment `osrs.cmd.*` is rejected by owod).
+        long subId = OwoCtlFrameCodec.nextOddId(nextOddId);
+        writeLocked(out, OwoCtlFrameCodec.buildEventsSubscribeRequest(subId, TOPIC_CMD_CLOSE, TOPIC_CMD_SCREENSHOT));
+        awaitOkResponse(in, out, subId, "events.subscribe", bufferedNotifications);
     }
 
-    private void readLoop(InputStream in) throws IOException {
+    private void readLoop(InputStream in, OutputStream out) throws IOException {
         while (running.get()) {
             JsonObject frame = OwoCtlFrameCodec.readFrame(in);
             if (frame == null) {
                 return;
             }
-            String type = getString(frame, "type");
-            if ("ping".equals(type)) {
-                long tsMs = getLong(frame, "ts_ms", 0L);
-                sendFrame(OwoCtlFrameCodec.buildPongFrame(tsMs));
-                continue;
-            }
-            if (!"notify".equals(type)) {
-                continue;
-            }
-            String method = getString(frame, "method");
-            JsonObject params = getObject(frame, "params");
-            if ("hub.draining".equals(method)) {
+            if (!handleFrame(frame, out, null)) {
                 return;
-            }
-            if ("state.delta".equals(method) && params != null) {
-                handleStateDelta(params);
-            } else if (("event.emit".equals(method) || "events.emit".equals(method)) && params != null) {
-                handleEventEmit(params);
             }
         }
     }
 
-    private JsonObject awaitOkResponse(InputStream in, long expectedId, String method) throws IOException {
+    private JsonObject awaitOkResponse(
+        InputStream in,
+        OutputStream out,
+        long expectedId,
+        String method,
+        List<JsonObject> bufferedNotifications
+    ) throws IOException {
         while (running.get()) {
             JsonObject frame = OwoCtlFrameCodec.readFrame(in);
             if (frame == null) {
                 throw new IOException("EOF waiting for '" + method + "' response");
             }
-            String type = getString(frame, "type");
-            if ("ping".equals(type)) {
-                long tsMs = getLong(frame, "ts_ms", 0L);
-                writeOrThrow(OwoCtlFrameCodec.buildPongFrame(tsMs));
-                continue;
-            }
-            if ("notify".equals(type)) {
-                String notifyMethod = getString(frame, "method");
-                JsonObject params = getObject(frame, "params");
-                if ("state.delta".equals(notifyMethod) && params != null) {
-                    handleStateDelta(params);
-                } else if (("event.emit".equals(notifyMethod) || "events.emit".equals(notifyMethod))
-                    && params != null) {
-                    handleEventEmit(params);
-                }
-                continue;
-            }
-            if ("res".equals(type) && getLong(frame, "id", -1L) == expectedId) {
-                boolean ok = getBoolean(frame, "ok", false);
-                if (!ok) {
+            if ("res".equals(OwoCtlFrameCodec.optString(frame, "type", null))
+                && OwoCtlFrameCodec.optLong(frame, "id", -1L) == expectedId) {
+                if (!Boolean.TRUE.equals(OwoCtlFrameCodec.optBoolean(frame, "ok", null))) {
                     throw new IOException("'" + method + "' rejected by owod: " + OwoCtlFrameCodec.toJson(frame));
                 }
                 return frame;
+            }
+            if (!handleFrame(frame, out, bufferedNotifications)) {
+                throw new IOException("hub.draining received while awaiting '" + method + "' response");
             }
         }
         throw new IOException("Transport stopped while awaiting '" + method + "' response");
     }
 
-    private void applyWatchSnapshot(JsonObject watchResponse) {
-        JsonObject result = getObject(watchResponse, "result");
+    /** Returns {@code false} when {@code hub.draining} requests a clean reconnect. */
+    private boolean handleFrame(JsonObject frame, OutputStream out, List<JsonObject> buffer) throws IOException {
+        String type = OwoCtlFrameCodec.optString(frame, "type", null);
+        if ("ping".equals(type)) {
+            long tsMs = OwoCtlFrameCodec.optLong(frame, "ts_ms", 0L);
+            writeLocked(out, OwoCtlFrameCodec.buildPongFrame(tsMs));
+            return true;
+        }
+        if ("res".equals(type)) {
+            if (!Boolean.TRUE.equals(OwoCtlFrameCodec.optBoolean(frame, "ok", null))) {
+                log.warn("owo-ctl request {} failed: {}", OwoCtlFrameCodec.optLong(frame, "id", -1L), frame.get("error"));
+                listener.onCallError();
+            }
+            return true;
+        }
+        if ("notify".equals(type)) {
+            if (buffer != null) {
+                if ("hub.draining".equals(OwoCtlFrameCodec.optString(frame, "method", null))) {
+                    return false;
+                }
+                buffer.add(frame);
+                return true;
+            }
+            return dispatchNotification(frame);
+        }
+        return true;
+    }
+
+    private boolean dispatchNotification(JsonObject frame) {
+        String method = OwoCtlFrameCodec.optString(frame, "method", null);
+        if ("hub.draining".equals(method)) {
+            return false;
+        }
+        JsonObject params = OwoCtlFrameCodec.optObject(frame, "params");
+        if (params == null) {
+            return true;
+        }
+        if ("state.delta".equals(method)) {
+            if ("mux".equals(OwoCtlFrameCodec.optString(params, "service_id", null))
+                && "mux.stage".equals(OwoCtlFrameCodec.optString(params, "key", null))) {
+                boolean removed = Boolean.TRUE.equals(OwoCtlFrameCodec.optBoolean(params, "removed", null));
+                JsonObject payload = OwoCtlFrameCodec.optObject(params, "payload");
+                if (removed || payload == null) {
+                    listener.onStageRemoved();
+                } else {
+                    listener.onStageUpdate(StageSnapshot.fromJson(payload));
+                }
+            }
+        } else if ("event.emit".equals(method) || "events.emit".equals(method)) {
+            String topic = OwoCtlFrameCodec.optString(params, "topic", null);
+            JsonObject payload = OwoCtlFrameCodec.optObject(params, "payload");
+            if (TOPIC_CMD_SCREENSHOT.equals(topic) && payload != null) {
+                listener.onScreenshotCommand(
+                    OwoCtlFrameCodec.optString(payload, "request_id", null),
+                    OwoCtlFrameCodec.optString(payload, "out_path", null)
+                );
+            } else if (TOPIC_CMD_CLOSE.equals(topic)) {
+                boolean force = payload != null
+                    && Boolean.TRUE.equals(OwoCtlFrameCodec.optBoolean(payload, "force", null));
+                listener.onCloseCommand(force);
+            }
+        }
+        return true;
+    }
+
+    private static void collectWatchSnapshot(JsonObject watchResponse, List<StageSnapshot> out) {
+        JsonObject result = OwoCtlFrameCodec.optObject(watchResponse, "result");
         if (result == null) {
             return;
         }
@@ -330,49 +382,18 @@ public final class BridgeStdioTransport {
                 continue;
             }
             JsonObject entry = elem.getAsJsonObject();
-            if ("mux".equals(getString(entry, "service_id"))
-                && "mux.stage".equals(getString(entry, "key"))) {
-                JsonObject payload = getObject(entry, "payload");
+            if ("mux".equals(OwoCtlFrameCodec.optString(entry, "service_id", null))
+                && "mux.stage".equals(OwoCtlFrameCodec.optString(entry, "key", null))) {
+                JsonObject payload = OwoCtlFrameCodec.optObject(entry, "payload");
                 if (payload != null) {
-                    listener.onStageUpdate(StageSnapshot.fromJson(payload));
+                    out.add(StageSnapshot.fromJson(payload));
                 }
             }
         }
     }
 
-    private void handleStateDelta(JsonObject params) {
-        if (!"mux".equals(getString(params, "service_id"))
-            || !"mux.stage".equals(getString(params, "key"))) {
-            return;
-        }
-        boolean removed = getBoolean(params, "removed", false);
-        JsonObject payload = getObject(params, "payload");
-        if (removed || payload == null) {
-            listener.onStageRemoved();
-            return;
-        }
-        listener.onStageUpdate(StageSnapshot.fromJson(payload));
-    }
-
-    private void handleEventEmit(JsonObject params) {
-        String topic = getString(params, "topic");
-        JsonObject payload = getObject(params, "payload");
-        if (TOPIC_CMD_SCREENSHOT.equals(topic) && payload != null) {
-            String requestId = getString(payload, "request_id");
-            String outPath = getString(payload, "out_path");
-            listener.onScreenshotCommand(requestId, outPath);
-        } else if (TOPIC_CMD_CLOSE.equals(topic)) {
-            boolean force = payload != null && getBoolean(payload, "force", false);
-            listener.onCloseCommand(force);
-        }
-    }
-
-    private void writeOrThrow(JsonObject frame) throws IOException {
+    private void writeLocked(OutputStream out, JsonObject frame) throws IOException {
         synchronized (writeLock) {
-            OutputStream out = activeOut;
-            if (out == null) {
-                throw new IOException("Bridge stdio output stream closed");
-            }
             OwoCtlFrameCodec.writeFrame(out, frame);
         }
     }
@@ -384,12 +405,7 @@ public final class BridgeStdioTransport {
             throw new IOException("owo-osrsd binary not found (checked OWO_OSRSD_BIN, /Applications, OWO_HOME)");
         }
         Path sock = resolveSocketPath(env, userHome);
-        ProcessBuilder pb = new ProcessBuilder(
-            bin.toString(),
-            "--bridge-stdio",
-            "--socket",
-            sock.toString()
-        );
+        ProcessBuilder pb = new ProcessBuilder(bin.toString(), "--bridge-stdio", "--socket", sock.toString());
         pb.redirectErrorStream(false);
         Process proc = pb.start();
         drainStderrAsync(proc.getErrorStream());
@@ -412,42 +428,36 @@ public final class BridgeStdioTransport {
         t.start();
     }
 
-    private static Path resolveOwoHome(Function<String, String> env, String userHome) {
-        String raw = env != null ? env.apply("OWO_HOME") : null;
-        if (raw != null && !raw.trim().isEmpty()) {
-            return Paths.get(raw.trim());
+    private static Path parseSafeAbsoluteExecutable(String raw) {
+        if (raw == null || raw.trim().isEmpty()) {
+            return null;
         }
-        return Paths.get(userHome != null ? userHome : ".", ".owo");
+        String trimmed = raw.trim();
+        for (int i = 0; i < trimmed.length(); i++) {
+            char c = trimmed.charAt(i);
+            if (c < 0x20 || c == 0x7f) {
+                return null;
+            }
+        }
+        try {
+            Path p = Paths.get(trimmed);
+            if (!p.isAbsolute()) {
+                return null;
+            }
+            for (Path seg : p) {
+                if ("..".equals(seg.toString())) {
+                    return null;
+                }
+            }
+            return isUsableExecutable(p) ? p : null;
+        } catch (InvalidPathException e) {
+            log.warn("Ignoring invalid OWO_OSRSD_BIN '{}': {}", trimmed, e.getMessage());
+            return null;
+        }
     }
 
     private static boolean isUsableExecutable(Path path) {
         return path != null && Files.isRegularFile(path) && Files.isExecutable(path);
-    }
-
-    private static String getString(JsonObject obj, String key) {
-        JsonElement el = obj.get(key);
-        return (el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isString())
-            ? el.getAsString()
-            : null;
-    }
-
-    private static JsonObject getObject(JsonObject obj, String key) {
-        JsonElement el = obj.get(key);
-        return (el != null && el.isJsonObject()) ? el.getAsJsonObject() : null;
-    }
-
-    private static long getLong(JsonObject obj, String key, long fallback) {
-        JsonElement el = obj.get(key);
-        return (el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isNumber())
-            ? el.getAsLong()
-            : fallback;
-    }
-
-    private static boolean getBoolean(JsonObject obj, String key, boolean fallback) {
-        JsonElement el = obj.get(key);
-        return (el != null && el.isJsonPrimitive() && el.getAsJsonPrimitive().isBoolean())
-            ? el.getAsBoolean()
-            : fallback;
     }
 
     private static final class ProcessConnection implements ChildConnection {
@@ -469,12 +479,33 @@ public final class BridgeStdioTransport {
 
         @Override
         public void close() {
+            // Close stdin first so owo-osrsd --bridge-stdio flushes any final frame and exits cleanly on EOF.
             try {
                 process.getOutputStream().close();
             } catch (IOException ignored) {
-                // Best-effort close to trigger graceful EOF exit in owo-osrsd --bridge-stdio.
+                // Already closed.
             }
-            process.destroy();
+            try {
+                if (!process.waitFor(200L, TimeUnit.MILLISECONDS)) {
+                    process.destroy();
+                    if (!process.waitFor(200L, TimeUnit.MILLISECONDS)) {
+                        process.destroyForcibly();
+                    }
+                }
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                process.destroyForcibly();
+            }
+            try {
+                process.getInputStream().close();
+            } catch (IOException ignored) {
+                // Best-effort close.
+            }
+            try {
+                process.getErrorStream().close();
+            } catch (IOException ignored) {
+                // Best-effort close.
+            }
         }
     }
 }
